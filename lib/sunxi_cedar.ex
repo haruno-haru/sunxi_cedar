@@ -33,7 +33,7 @@ defmodule SunxiCedar do
       {:ok, frames} = SunxiCedar.Decoder.decode_all(worker, h264_bytes, codec: :h264)
   """
 
-  alias SunxiCedar.{DmaHeap, G2D, NIF, Worker}
+  alias SunxiCedar.{DmaHeap, Error, G2D, NIF, Worker}
 
   @doc """
   Returns a child specification for supervising a `SunxiCedar.Worker`.
@@ -67,32 +67,56 @@ defmodule SunxiCedar do
 
   @doc """
   Probes all three subsystems (NIF/DMA-BUF heap, G2D, and Cedar video libraries)
-  and returns a diagnostic summary map.
+  using a temporary isolated worker and returns a diagnostic summary map.
   """
-  @spec info([Worker.option()]) :: {:ok, map()}
-  def info(opts \\ []) when is_list(opts) do
+  @spec probe([Worker.option()]) :: {:ok, map()}
+  def probe(opts \\ []) when is_list(opts) do
+    cedar = probe_worker(opts)
+    {:ok, build_summary(cedar)}
+  end
+
+  @doc """
+  Returns a diagnostic summary map for all three subsystems (NIF/DMA-BUF heap,
+  G2D, and Cedar video libraries).
+
+  Accepts either a keyword list of probe options (delegating to `probe/1`) or a
+  running `SunxiCedar.Worker` server (pid, registered name, or `{:via, ...}` tuple),
+  querying the running worker directly without spawning a temporary process.
+  """
+  @spec info(GenServer.server() | [Worker.option()]) :: {:ok, map()} | {:error, Error.t()}
+  def info(server_or_opts \\ [])
+
+  def info(opts) when is_list(opts) do
+    probe(opts)
+  end
+
+  def info(server) when is_pid(server) or is_atom(server) or is_tuple(server) do
+    with {:ok, cedar} <- Worker.info(server) do
+      {:ok, build_summary(cedar)}
+    end
+  end
+
+  defp build_summary(cedar) do
     nif_loaded = NIF.loaded?()
     platform_supported = nif_loaded and NIF.platform_supported()
     dma_heap_reserved = DmaHeap.available?(:reserved)
     dma_heap_system = DmaHeap.available?(:system)
     g2d_avail = G2D.available?()
     g2d_version = probe_g2d_version(g2d_avail)
-    cedar = probe_worker(opts)
 
-    {:ok,
-     %{
-       nif_loaded: nif_loaded,
-       platform_supported: platform_supported,
-       dma_heap: %{
-         reserved: dma_heap_reserved,
-         system: dma_heap_system
-       },
-       g2d: %{
-         available: g2d_avail,
-         version: g2d_version
-       },
-       cedar: cedar
-     }}
+    %{
+      nif_loaded: nif_loaded,
+      platform_supported: platform_supported,
+      dma_heap: %{
+        reserved: dma_heap_reserved,
+        system: dma_heap_system
+      },
+      g2d: %{
+        available: g2d_avail,
+        version: g2d_version
+      },
+      cedar: cedar
+    }
   end
 
   defp probe_g2d_version(false), do: nil

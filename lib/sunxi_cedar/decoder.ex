@@ -2,8 +2,9 @@ defmodule SunxiCedar.Decoder do
   @moduledoc """
   Hardware video decoder backed by the isolated `SunxiCedar.Worker`.
 
-  Supports `:h264`, `:hevc` (alias `:h265`), `:mjpeg`, `:vp8`, and `:vp9` decoding
-  to packed `:yuv420p` or `:nv12` `%SunxiCedar.Frame{}` structs.
+  Supports `:h264`, `:hevc` (alias `:h265`), `:mjpeg` (alias `:jpeg`), `:vp8`,
+  and `:vp9` decoding to packed `:yuv420p` (alias `:i420`) or `:nv12`
+  `%SunxiCedar.Frame{}` structs.
 
   For `:hevc`, `:vp8`, and `:vp9`, requesting `:yuv420p` output automatically
   configures CedarX for `NV12` and deinterleaves chroma planes in C using
@@ -15,19 +16,22 @@ defmodule SunxiCedar.Decoder do
   @default_vbv_size 4 * 1024 * 1024
   @default_smooth_frames 2
   @max_dim 8192
+  @max_packet_bytes 32 * 1024 * 1024
+  @min_i64 -0x8000000000000000
+  @max_i64 0x7FFFFFFFFFFFFFFF
 
   @enforce_keys [:worker, :worker_ref, :id, :codec, :format]
   defstruct [:worker, :worker_ref, :id, :codec, :format, width: 0, height: 0]
 
-  @type codec :: :h264 | :hevc | :h265 | :mjpeg | :vp8 | :vp9
-  @type output_format :: :yuv420p | :nv12
+  @type codec :: :h264 | :hevc | :h265 | :mjpeg | :jpeg | :vp8 | :vp9
+  @type output_format :: :yuv420p | :i420 | :nv12
 
   @type t :: %__MODULE__{
           worker: GenServer.server(),
           worker_ref: reference(),
           id: pos_integer(),
           codec: :h264 | :hevc | :mjpeg | :vp8 | :vp9,
-          format: output_format(),
+          format: :yuv420p | :nv12,
           width: non_neg_integer(),
           height: non_neg_integer()
         }
@@ -37,8 +41,8 @@ defmodule SunxiCedar.Decoder do
 
   ## Options
 
-    * `:codec` (required) - `:h264`, `:hevc` (`:h265`), `:mjpeg`, `:vp8`, or `:vp9`.
-    * `:format` - Output pixel format (`:yuv420p` or `:nv12`, default `:yuv420p`).
+    * `:codec` (required) - `:h264`, `:hevc` (`:h265`), `:mjpeg` (`:jpeg`), `:vp8`, or `:vp9`.
+    * `:format` - Output pixel format (`:yuv420p`, `:i420`, or `:nv12`, default `:yuv420p`).
     * `:width` - Optional initial width hint (`0..8192`, default `0`).
     * `:height` - Optional initial height hint (`0..8192`, default `0`).
     * `:vbv_size` - Stream ring buffer size in bytes (default `4_194_304`).
@@ -75,10 +79,37 @@ defmodule SunxiCedar.Decoder do
          worker_ref: worker_ref,
          id: id,
          codec: normalize_codec(codec_opt),
-         format: fmt,
+         format: normalize_format(fmt),
          width: width,
          height: height
        }}
+    end
+  end
+
+  @doc """
+  Opens a decoder with `opts`, passes it to `fun.(decoder)`, and guarantees
+  deterministic cleanup via `close/2` afterward.
+  """
+  @spec with_decoder(GenServer.server(), keyword(), (t() -> result)) ::
+          result | {:error, Error.t()}
+        when result: var
+  def with_decoder(worker, opts, fun) when is_list(opts) and is_function(fun, 1) do
+    case open(worker, opts) do
+      {:ok, dec} ->
+        call_opts = Keyword.take(opts, [:timeout])
+
+        try do
+          fun.(dec)
+        after
+          try do
+            _ = close(dec, call_opts)
+          catch
+            _, _ -> :ok
+          end
+        end
+
+      {:error, _} = err ->
+        err
     end
   end
 
@@ -88,7 +119,7 @@ defmodule SunxiCedar.Decoder do
 
   ## Options
 
-    * `:pts` - Presentation timestamp in microseconds (default `0`).
+    * `:pts` - Signed 64-bit presentation timestamp in microseconds (default `0`).
     * `:timeout` - RPC timeout in milliseconds, `:infinity`, or `:default`.
   """
   @spec push(t(), binary(), keyword()) :: {:ok, [Frame.t()]} | {:error, Error.t()}
@@ -122,12 +153,14 @@ defmodule SunxiCedar.Decoder do
 
   @doc """
   Closes `decoder` and releases its CedarX decoder context inside the worker.
+
+  Idempotent on the live owning worker (closing an already-closed handle returns `:ok`).
+  Returns `{:error, %SunxiCedar.Error{reason: :stale_handle}}` if the worker restarted.
   """
   @spec close(t(), keyword()) :: :ok | {:error, Error.t()}
   def close(%__MODULE__{} = dec, opts \\ []) when is_list(opts) do
-    with {:ok, timeout} <- Worker.parse_timeout_opt(opts),
-         {:ok, :ok} <-
-           Worker.rpc(
+    with {:ok, timeout} <- Worker.parse_timeout_opt(opts) do
+      case Worker.rpc(
              dec.worker,
              :dec_close,
              {:handle, dec.id, dec.worker_ref},
@@ -135,7 +168,10 @@ defmodule SunxiCedar.Decoder do
              nil,
              timeout
            ) do
-      :ok
+        {:ok, :ok} -> :ok
+        {:error, %Error{reason: :slot_not_found}} -> :ok
+        {:error, %Error{}} = err -> err
+      end
     end
   end
 
@@ -146,7 +182,7 @@ defmodule SunxiCedar.Decoder do
 
   ## Options
 
-    * `:codec` - `:h264`, `:hevc` (`:h265`), `:mjpeg`, `:vp8`, `:vp9`, or `:auto`
+    * `:codec` - `:h264`, `:hevc` (`:h265`), `:mjpeg` (`:jpeg`), `:vp8`, `:vp9`, or `:auto`
       (auto-detects IVF `"DKIF"` and JPEG SOI `0xFF 0xD8`; default `:auto`).
     * All `open/2` options (`:format`, `:width`, `:height`, `:vbv_size`, `:smooth_frames`, `:timeout`).
   """
@@ -157,22 +193,15 @@ defmodule SunxiCedar.Decoder do
            Keyword.keyword?(opts) ||
              {:error, Error.new(:invalid_options, stage: :bitstream)},
          {:ok, codec, open_hints, packets} <- extract_packets(bitstream, opts),
-         open_opts <- opts |> Keyword.merge(open_hints) |> Keyword.put(:codec, codec),
-         {:ok, dec} <- open(worker, open_opts) do
+         open_opts <- opts |> Keyword.merge(open_hints) |> Keyword.put(:codec, codec) do
       call_opts = Keyword.take(opts, [:timeout])
 
-      try do
+      with_decoder(worker, open_opts, fn dec ->
         with {:ok, pushed_frames} <- push_packets(dec, packets, call_opts, []),
              {:ok, flushed_frames} <- flush(dec, call_opts) do
           {:ok, pushed_frames ++ flushed_frames}
         end
-      after
-        try do
-          _ = close(dec, call_opts)
-        catch
-          _, _ -> :ok
-        end
-      end
+      end)
     end
   end
 
@@ -182,17 +211,28 @@ defmodule SunxiCedar.Decoder do
     case requested do
       :auto ->
         cond do
+          bitstream == <<>> ->
+            {:error,
+             Error.new(:invalid_bitstream, stage: :bitstream, message: "Empty video bitstream")}
+
           match?(<<"DKIF", _::binary>>, bitstream) ->
             extract_ivf_packets(bitstream, nil)
 
           match?(<<0xFF, 0xD8, _::binary>>, bitstream) ->
             extract_jpeg_packets(bitstream)
 
-          true ->
+          BitStream.split_annex_b(bitstream) != [] ->
             {:error,
              Error.new(:invalid_options,
                stage: :bitstream,
-               message: "Specify :codec (:h264 or :hevc) for Annex-B bitstreams"
+               message: "Detected Annex-B start codes; specify :codec (:h264 or :hevc)"
+             )}
+
+          true ->
+            {:error,
+             Error.new(:invalid_bitstream,
+               stage: :bitstream,
+               message: "Unrecognized video bitstream format"
              )}
         end
 
@@ -214,7 +254,7 @@ defmodule SunxiCedar.Decoder do
           {:ok, normalize_codec(codec), [], packets}
         end
 
-      :mjpeg ->
+      codec when codec in [:mjpeg, :jpeg] ->
         extract_jpeg_packets(bitstream)
 
       codec when codec in [:vp8, :vp9] ->
@@ -277,17 +317,21 @@ defmodule SunxiCedar.Decoder do
     end
   end
 
-  defp push_packets(_dec, [], _call_opts, acc), do: {:ok, acc}
+  defp push_packets(_dec, [], _call_opts, acc), do: {:ok, Enum.reverse(acc)}
 
   defp push_packets(dec, [{pts, data} | rest], call_opts, acc) do
     case push(dec, data, Keyword.put(call_opts, :pts, pts)) do
-      {:ok, frames} -> push_packets(dec, rest, call_opts, acc ++ frames)
+      {:ok, frames} -> push_packets(dec, rest, call_opts, Enum.reverse(frames, acc))
       {:error, %Error{} = err} -> {:error, err}
     end
   end
 
   defp normalize_codec(:h265), do: :hevc
+  defp normalize_codec(:jpeg), do: :mjpeg
   defp normalize_codec(c), do: c
+
+  defp normalize_format(:i420), do: :yuv420p
+  defp normalize_format(f), do: f
 
   defp fetch_codec(codec) do
     case Protocol.dec_codec_code(codec) do
@@ -350,7 +394,7 @@ defmodule SunxiCedar.Decoder do
         {:error,
          Error.new(:invalid_request, stage: :decoder_push, message: "Empty packet binary")}
 
-      byte_size(data) + 25 > Protocol.max_frame_bytes() ->
+      byte_size(data) > @max_packet_bytes ->
         {:error, Error.new(:frame_too_large, stage: :decoder_push)}
 
       true ->
@@ -363,11 +407,15 @@ defmodule SunxiCedar.Decoder do
      Error.new(:invalid_request, stage: :decoder_push, message: "Packet data must be a binary")}
   end
 
-  defp validate_pts(pts) when is_integer(pts), do: {:ok, pts}
+  defp validate_pts(pts) when is_integer(pts) and pts >= @min_i64 and pts <= @max_i64,
+    do: {:ok, pts}
 
   defp validate_pts(other) do
     {:error,
-     Error.new(:invalid_options, stage: :decoder_push, message: "Invalid :pts #{inspect(other)}")}
+     Error.new(:invalid_options,
+       stage: :decoder_push,
+       message: "Invalid :pts (must be signed 64-bit integer): #{inspect(other)}"
+     )}
   end
 
   defimpl Inspect do

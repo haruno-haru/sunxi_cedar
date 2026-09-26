@@ -45,25 +45,34 @@ defmodule SunxiCedar.BitStreamTest do
              ]
     end
 
-    test "groups HEVC VPS/SPS/PPS with IDR and splits TRAIL_R frames" do
+    test "groups HEVC VPS/SPS/PPS with IDR, keeps SUFFIX_SEI_NUT (40) with its AU, and attaches trailing non-VCL" do
       # HEVC NAL header: type = (byte0 >>> 1) &&& 0x3F
-      # VPS=32 -> 0x40, SPS=33 -> 0x42, PPS=34 -> 0x44, IDR_W_RADL=19 -> 0x26, TRAIL_R=1 -> 0x02
+      # VPS=32 -> 0x40, SPS=33 -> 0x42, PPS=34 -> 0x44, PREFIX_SEI=39 -> 0x4E,
+      # SUFFIX_SEI=40 -> 0x50, EOS=36 -> 0x48, EOB=37 -> 0x4A,
+      # IDR_W_RADL=19 -> 0x26, TRAIL_R=1 -> 0x02
       vps = <<0, 0, 0, 1, 0x40, 0x01, 0xAA>>
       sps = <<0, 0, 0, 1, 0x42, 0x01, 0xBB>>
       pps = <<0, 0, 0, 1, 0x44, 0x01, 0xCC>>
+      prefix_sei = <<0, 0, 0, 1, 0x4E, 0x01, 0x05>>
       idr = <<0, 0, 0, 1, 0x26, 0x01, 0x80, 0x11>>
+      suffix_sei = <<0, 0, 0, 1, 0x50, 0x01, 0x84, 0x99>>
       trail = <<0, 0, 0, 1, 0x02, 0x01, 0x80, 0x22>>
+      eos = <<0, 0, 0, 1, 0x48, 0x01>>
+      eob = <<0, 0, 0, 1, 0x4A, 0x01>>
+      trailing_aud = <<0, 0, 0, 1, 0x46, 0x01, 0x50>>
 
-      stream = vps <> sps <> pps <> idr <> trail
+      stream =
+        vps <>
+          sps <> pps <> prefix_sei <> idr <> suffix_sei <> trail <> eos <> eob <> trailing_aud
 
       assert BitStream.split_access_units(stream, :hevc) == [
-               vps <> sps <> pps <> idr,
-               trail
+               vps <> sps <> pps <> prefix_sei <> idr <> suffix_sei,
+               trail <> eos <> eob <> trailing_aud
              ]
 
       assert BitStream.split_access_units(stream, :h265) == [
-               vps <> sps <> pps <> idr,
-               trail
+               vps <> sps <> pps <> prefix_sei <> idr <> suffix_sei,
+               trail <> eos <> eob <> trailing_aud
              ]
     end
   end
@@ -118,23 +127,36 @@ defmodule SunxiCedar.BitStreamTest do
                 width: 640,
                 height: 360,
                 frames: [%{pts: 100, data: <<9, 8, 7, 6, 5>>}]
-              }} =
-               BitStream.parse_ivf(vp9_ivf)
+              }} = BitStream.parse_ivf(vp9_ivf)
     end
 
-    test "rejects malformed, truncated, unsupported-codec, and out-of-range IVF inputs" do
+    test "rejects malformed, truncated, odd-dimension, zero-frame, and zero-fps_den IVF inputs" do
       # Bad magic
       assert {:error, :invalid_bitstream} = BitStream.parse_ivf(<<"NOPE", 0::224>>)
       # Unsupported fourcc
       assert {:error, :invalid_bitstream} =
                BitStream.parse_ivf(build_ivf("AV01", 320, 240, 30, 1, []))
 
-      # Oversized dimensions
+      # Oversized / zero / odd dimensions
       assert {:error, :invalid_bitstream} =
                BitStream.parse_ivf(build_ivf("VP90", 9000, 240, 30, 1, []))
 
       assert {:error, :invalid_bitstream} =
                BitStream.parse_ivf(build_ivf("VP90", 0, 240, 30, 1, []))
+
+      assert {:error, :invalid_bitstream} =
+               BitStream.parse_ivf(build_ivf("VP90", 321, 240, 30, 1, []))
+
+      assert {:error, :invalid_bitstream} =
+               BitStream.parse_ivf(build_ivf("VP90", 320, 241, 30, 1, []))
+
+      # Zero fps_den
+      assert {:error, :invalid_bitstream} =
+               BitStream.parse_ivf(build_ivf("VP90", 320, 240, 30, 0, [{0, <<1, 2>>}]))
+
+      # Zero-byte frame payload
+      assert {:error, :invalid_bitstream} =
+               BitStream.parse_ivf(build_ivf("VP80", 320, 240, 30, 1, [{0, <<>>}]))
 
       # Truncated frame payload
       valid_hdr = build_ivf("VP80", 320, 240, 30, 1, [])

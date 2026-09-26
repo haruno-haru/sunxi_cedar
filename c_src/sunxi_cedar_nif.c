@@ -9,10 +9,23 @@
  * {:error, :unsupported_platform} so pure-Elixir and worker test suites run everywhere.
  */
 
+#if !defined(__linux__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
+
 #include <erl_nif.h>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#ifdef __APPLE__
+#include <sys/ucred.h>
+#include <sys/un.h>
+#endif
 
 #include "sunxi_g2d_uapi.h"
 
@@ -25,16 +38,114 @@ static ERL_NIF_TERM ATOM_UNSUPPORTED_PLATFORM;
 static ERL_NIF_TERM ATOM_DMABUF;
 static ERL_NIF_TERM ATOM_FD;
 
+static ERL_NIF_TERM errno_to_atom(ErlNifEnv *env, int err) {
+    switch (err) {
+        case EACCES:     return enif_make_atom(env, "eacces");
+        case EAGAIN:     return enif_make_atom(env, "eagain");
+        case EBADF:      return enif_make_atom(env, "ebadf");
+        case EBUSY:      return enif_make_atom(env, "ebusy");
+        case EFAULT:     return enif_make_atom(env, "efault");
+        case EINTR:      return enif_make_atom(env, "eintr");
+        case EINVAL:     return enif_make_atom(env, "einval");
+        case EIO:        return enif_make_atom(env, "eio");
+        case ENODEV:     return enif_make_atom(env, "enodev");
+        case ENOENT:     return enif_make_atom(env, "enoent");
+        case ENOMEM:     return enif_make_atom(env, "enomem");
+        case ENOSPC:     return enif_make_atom(env, "enospc");
+        case ENOTTY:     return enif_make_atom(env, "enotty");
+        case EOPNOTSUPP: return enif_make_atom(env, "eopnotsupp");
+        case EPERM:      return enif_make_atom(env, "eperm");
+        case ERANGE:     return enif_make_atom(env, "erange");
+        case ETIMEDOUT:  return enif_make_atom(env, "etimedout");
+        default:
+            return enif_make_tuple2(env, enif_make_atom(env, "errno"), enif_make_int(env, err));
+    }
+}
+
+static ERL_NIF_TERM make_error_errno(ErlNifEnv *env, int err) {
+    return enif_make_tuple2(env, ATOM_ERROR, errno_to_atom(env, err));
+}
+
+static ERL_NIF_TERM make_error_atom(ErlNifEnv *env, const char *name) {
+    return enif_make_tuple2(env, ATOM_ERROR, enif_make_atom(env, name));
+}
+
+static ERL_NIF_TERM nif_close_raw_fd(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    int fd = -1;
+    if (argc != 1 || !enif_get_int(env, argv[0], &fd)) {
+        return enif_make_badarg(env);
+    }
+    if (fd <= 2) {
+        return make_error_atom(env, "invalid_fd");
+    }
+    if (close(fd) != 0) {
+        return make_error_errno(env, errno);
+    }
+    return ATOM_OK;
+}
+
+static ERL_NIF_TERM nif_unix_peer_cred(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    int fd = -1;
+    if (argc != 1 || !enif_get_int(env, argv[0], &fd)) {
+        return enif_make_badarg(env);
+    }
+    if (fd < 0) {
+        return make_error_atom(env, "invalid_fd");
+    }
+#ifdef __linux__
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    memset(&cred, 0, sizeof(cred));
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+        return make_error_errno(env, errno);
+    }
+    ERL_NIF_TERM tup = enif_make_tuple2(
+        env,
+        enif_make_int(env, (int)cred.pid),
+        enif_make_uint(env, (unsigned int)cred.uid)
+    );
+    return enif_make_tuple2(env, ATOM_OK, tup);
+#elif defined(__APPLE__)
+    pid_t peer_pid = -1;
+    socklen_t pid_len = sizeof(peer_pid);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer_pid, &pid_len) != 0) {
+        return make_error_errno(env, errno);
+    }
+    uid_t euid = 0;
+    gid_t egid = 0;
+    if (getpeereid(fd, &euid, &egid) != 0) {
+        return make_error_errno(env, errno);
+    }
+    ERL_NIF_TERM tup = enif_make_tuple2(
+        env,
+        enif_make_int(env, (int)peer_pid),
+        enif_make_uint(env, (unsigned int)euid)
+    );
+    return enif_make_tuple2(env, ATOM_OK, tup);
+#else
+    return enif_make_tuple2(env, ATOM_ERROR, ATOM_UNSUPPORTED_PLATFORM);
+#endif
+}
+
+static ERL_NIF_TERM nif_unix_euid(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    (void)argv;
+    return enif_make_uint(env, (unsigned int)geteuid());
+}
+
 #ifdef __linux__
 
-#include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <unistd.h>
+#include <sys/vfs.h>
+#include <time.h>
+
+#ifndef DMA_BUF_FS_MAGIC
+#define DMA_BUF_FS_MAGIC 0x444d4142u
+#endif
 
 #if defined(__has_include)
 #if __has_include(<linux/dma-heap.h>)
@@ -73,9 +184,12 @@ struct dma_buf_sync {
 #define DMA_BUF_IOCTL_SYNC _IOW(DMA_BUF_BASE, 0, struct dma_buf_sync)
 #endif
 
-#define SUNXI_CEDAR_MAX_ALLOC_BYTES (256ULL * 1024ULL * 1024ULL)
-#define SUNXI_CEDAR_G2D_MIN_DIM     2u
-#define SUNXI_CEDAR_G2D_MAX_DIM     8192u
+#define SUNXI_CEDAR_MAX_ALLOC_BYTES   (256ULL * 1024ULL * 1024ULL)
+#define SUNXI_CEDAR_G2D_MIN_DIM       2u
+#define SUNXI_CEDAR_G2D_MAX_DIM       8192u
+#define SUNXI_CEDAR_SYNC_MAX_EAGAIN   32
+#define SUNXI_G2D_ROT_90_H            ((uint32_t)(G2D_ROT_90 | G2D_ROT_H))
+#define SUNXI_G2D_ROT_90_V            ((uint32_t)(G2D_ROT_90 | G2D_ROT_V))
 
 typedef struct {
     pthread_mutex_t lock;
@@ -86,13 +200,15 @@ typedef struct {
 } sunxi_dma_heap_t;
 
 typedef struct {
-    pthread_mutex_t lock;
-    int             lock_inited;
-    int             fd;
-    uint64_t        size;
-    void           *map;
-    int             closed;
-    int             active_ops;
+    pthread_mutex_t  lock;
+    int              lock_inited;
+    pthread_rwlock_t io_lock;
+    int              io_lock_inited;
+    int              fd;
+    uint64_t         size;
+    void            *map;
+    int              closed;
+    int              active_ops;
 } sunxi_dmabuf_t;
 
 typedef struct {
@@ -111,38 +227,6 @@ static ErlNifResourceType *G2D_RES_TYPE      = NULL;
 /* Error and ioctl helpers                                                   */
 /* ========================================================================= */
 
-static ERL_NIF_TERM errno_to_atom(ErlNifEnv *env, int err) {
-    switch (err) {
-        case EACCES:     return enif_make_atom(env, "eacces");
-        case EAGAIN:     return enif_make_atom(env, "eagain");
-        case EBADF:      return enif_make_atom(env, "ebadf");
-        case EBUSY:      return enif_make_atom(env, "ebusy");
-        case EFAULT:     return enif_make_atom(env, "efault");
-        case EINTR:      return enif_make_atom(env, "eintr");
-        case EINVAL:     return enif_make_atom(env, "einval");
-        case EIO:        return enif_make_atom(env, "eio");
-        case ENODEV:     return enif_make_atom(env, "enodev");
-        case ENOENT:     return enif_make_atom(env, "enoent");
-        case ENOMEM:     return enif_make_atom(env, "enomem");
-        case ENOSPC:     return enif_make_atom(env, "enospc");
-        case ENOTTY:     return enif_make_atom(env, "enotty");
-        case EOPNOTSUPP: return enif_make_atom(env, "eopnotsupp");
-        case EPERM:      return enif_make_atom(env, "eperm");
-        case ERANGE:     return enif_make_atom(env, "erange");
-        case ETIMEDOUT:  return enif_make_atom(env, "etimedout");
-        default:
-            return enif_make_tuple2(env, enif_make_atom(env, "errno"), enif_make_int(env, err));
-    }
-}
-
-static ERL_NIF_TERM make_error_errno(ErlNifEnv *env, int err) {
-    return enif_make_tuple2(env, ATOM_ERROR, errno_to_atom(env, err));
-}
-
-static ERL_NIF_TERM make_error_atom(ErlNifEnv *env, const char *name) {
-    return enif_make_tuple2(env, ATOM_ERROR, enif_make_atom(env, name));
-}
-
 static int retry_ioctl(int fd, unsigned long req, void *arg) {
     int ret;
     do {
@@ -154,11 +238,26 @@ static int retry_ioctl(int fd, unsigned long req, void *arg) {
 static int dmabuf_sync(int fd, uint64_t flags) {
     struct dma_buf_sync sync;
     sync.flags = flags;
-    int ret;
-    do {
-        ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
-    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
-    return ret;
+    int eagain_retries = 0;
+    for (;;) {
+        int ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+        if (ret == 0) {
+            return 0;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN) {
+            if (++eagain_retries > SUNXI_CEDAR_SYNC_MAX_EAGAIN) {
+                errno = EAGAIN;
+                return -1;
+            }
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+            (void)nanosleep(&ts, NULL);
+            continue;
+        }
+        return -1;
+    }
 }
 
 static int get_path_arg(ErlNifEnv *env, ERL_NIF_TERM term, char *out, size_t out_size) {
@@ -177,12 +276,34 @@ static int get_path_arg(ErlNifEnv *env, ERL_NIF_TERM term, char *out, size_t out
     return 1;
 }
 
+static int validate_device_path(const char *path, const char *prefix, int require_suffix) {
+    size_t plen = strlen(prefix);
+    if (strncmp(path, prefix, plen) != 0) {
+        return 0;
+    }
+    const char *suffix = path + plen;
+    if (require_suffix && suffix[0] == '\0') {
+        return 0;
+    }
+    if (strchr(suffix, '/') != NULL) {
+        return 0;
+    }
+    if (strcmp(suffix, ".") == 0 || strcmp(suffix, "..") == 0 || strstr(suffix, "..") != NULL) {
+        return 0;
+    }
+    return 1;
+}
+
 static int open_char_device(const char *path, int *fd_out, int *err_out, int *not_chr_out) {
     *fd_out = -1;
     *err_out = 0;
     *not_chr_out = 0;
 
-    int fd = open(path, O_RDWR | O_CLOEXEC);
+    int fd = -1;
+    do {
+        fd = open(path, O_RDWR | O_CLOEXEC | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW);
+    } while (fd < 0 && errno == EINTR);
+
     if (fd < 0) {
         *err_out = errno;
         return 0;
@@ -198,6 +319,11 @@ static int open_char_device(const char *path, int *fd_out, int *err_out, int *no
         close(fd);
         *not_chr_out = 1;
         return 0;
+    }
+
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK) != 0) {
+        (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     }
 
     *fd_out = fd;
@@ -315,6 +441,41 @@ static void dmabuf_res_dtor(ErlNifEnv *env, void *obj) {
         pthread_mutex_destroy(&b->lock);
         b->lock_inited = 0;
     }
+    if (b->io_lock_inited) {
+        pthread_rwlock_destroy(&b->io_lock);
+        b->io_lock_inited = 0;
+    }
+}
+
+static void lock_two_dmabufs(sunxi_dmabuf_t *src_buf, sunxi_dmabuf_t *dst_buf) {
+    if (src_buf && dst_buf) {
+        if (src_buf == dst_buf) {
+            pthread_rwlock_wrlock(&dst_buf->io_lock);
+        } else if ((uintptr_t)src_buf < (uintptr_t)dst_buf) {
+            pthread_rwlock_rdlock(&src_buf->io_lock);
+            pthread_rwlock_wrlock(&dst_buf->io_lock);
+        } else {
+            pthread_rwlock_wrlock(&dst_buf->io_lock);
+            pthread_rwlock_rdlock(&src_buf->io_lock);
+        }
+    } else if (src_buf) {
+        pthread_rwlock_rdlock(&src_buf->io_lock);
+    } else if (dst_buf) {
+        pthread_rwlock_wrlock(&dst_buf->io_lock);
+    }
+}
+
+static void unlock_two_dmabufs(sunxi_dmabuf_t *src_buf, sunxi_dmabuf_t *dst_buf) {
+    if (src_buf && dst_buf && src_buf == dst_buf) {
+        pthread_rwlock_unlock(&dst_buf->io_lock);
+        return;
+    }
+    if (dst_buf) {
+        pthread_rwlock_unlock(&dst_buf->io_lock);
+    }
+    if (src_buf) {
+        pthread_rwlock_unlock(&src_buf->io_lock);
+    }
 }
 
 static int acquire_g2d(sunxi_g2d_t *g, int *fd_out) {
@@ -385,7 +546,7 @@ static ERL_NIF_TERM nif_char_device_available(ErlNifEnv *env, int argc, const ER
     if (stat(path, &st) != 0 || !S_ISCHR(st.st_mode)) {
         return ATOM_FALSE;
     }
-    if (access(path, R_OK | W_OK) != 0) {
+    if (faccessat(AT_FDCWD, path, R_OK | W_OK, AT_EACCESS) != 0) {
         return ATOM_FALSE;
     }
     return ATOM_TRUE;
@@ -396,7 +557,8 @@ static ERL_NIF_TERM nif_dma_heap_open(ErlNifEnv *env, int argc, const ERL_NIF_TE
         return enif_make_badarg(env);
     }
     char path[PATH_MAX];
-    if (!get_path_arg(env, argv[0], path, sizeof(path))) {
+    if (!get_path_arg(env, argv[0], path, sizeof(path)) ||
+        !validate_device_path(path, "/dev/dma_heap/", 1)) {
         return make_error_atom(env, "invalid_path");
     }
 
@@ -414,6 +576,7 @@ static ERL_NIF_TERM nif_dma_heap_open(ErlNifEnv *env, int argc, const ERL_NIF_TE
         return make_error_atom(env, "enomem");
     }
     memset(h, 0, sizeof(*h));
+    h->fd = -1;
     if (pthread_mutex_init(&h->lock, NULL) != 0) {
         close(fd);
         enif_release_resource(h);
@@ -482,7 +645,12 @@ static ERL_NIF_TERM nif_dma_heap_alloc(ErlNifEnv *env, int argc, const ERL_NIF_T
     }
 
     int buf_fd = (int)alloc.fd;
-    if (buf_fd < 0) {
+    if (buf_fd <= 2 || buf_fd == heap_fd) {
+        return make_error_atom(env, "eio");
+    }
+
+    struct statfs sfs;
+    if (fstatfs(buf_fd, &sfs) != 0 || (uint64_t)sfs.f_type != (uint64_t)DMA_BUF_FS_MAGIC) {
         return make_error_atom(env, "eio");
     }
 
@@ -500,6 +668,7 @@ static ERL_NIF_TERM nif_dma_heap_alloc(ErlNifEnv *env, int argc, const ERL_NIF_T
         return make_error_atom(env, "enomem");
     }
     memset(b, 0, sizeof(*b));
+    b->fd = -1;
     if (pthread_mutex_init(&b->lock, NULL) != 0) {
         munmap(ptr, (size_t)req_size);
         close(buf_fd);
@@ -507,6 +676,13 @@ static ERL_NIF_TERM nif_dma_heap_alloc(ErlNifEnv *env, int argc, const ERL_NIF_T
         return make_error_atom(env, "enomem");
     }
     b->lock_inited = 1;
+    if (pthread_rwlock_init(&b->io_lock, NULL) != 0) {
+        munmap(ptr, (size_t)req_size);
+        close(buf_fd);
+        enif_release_resource(b);
+        return make_error_atom(env, "enomem");
+    }
+    b->io_lock_inited = 1;
     b->fd = buf_fd;
     b->size = (uint64_t)req_size;
     b->map = ptr;
@@ -516,10 +692,9 @@ static ERL_NIF_TERM nif_dma_heap_alloc(ErlNifEnv *env, int argc, const ERL_NIF_T
     ERL_NIF_TERM res_term = enif_make_resource(env, b);
     enif_release_resource(b);
 
-    ERL_NIF_TERM tup = enif_make_tuple3(
+    ERL_NIF_TERM tup = enif_make_tuple2(
         env,
         res_term,
-        enif_make_int(env, buf_fd),
         enif_make_uint64(env, req_size)
     );
     return enif_make_tuple2(env, ATOM_OK, tup);
@@ -543,6 +718,27 @@ static ERL_NIF_TERM nif_dmabuf_fd(ErlNifEnv *env, int argc, const ERL_NIF_TERM a
         return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
     }
     return enif_make_tuple2(env, ATOM_OK, enif_make_int(env, fd));
+}
+
+static ERL_NIF_TERM nif_dmabuf_dup_fd(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    sunxi_dmabuf_t *b = NULL;
+    if (argc != 1 || !enif_get_resource(env, argv[0], DMABUF_RES_TYPE, (void **)&b)) {
+        return enif_make_badarg(env);
+    }
+
+    pthread_mutex_lock(&b->lock);
+    if (b->closed || b->fd < 0) {
+        pthread_mutex_unlock(&b->lock);
+        return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    }
+    int dup_fd = fcntl(b->fd, F_DUPFD_CLOEXEC, 3);
+    int err = errno;
+    pthread_mutex_unlock(&b->lock);
+
+    if (dup_fd < 0) {
+        return make_error_errno(env, err);
+    }
+    return enif_make_tuple2(env, ATOM_OK, enif_make_int(env, dup_fd));
 }
 
 static ERL_NIF_TERM nif_dmabuf_size(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -586,8 +782,11 @@ static ERL_NIF_TERM nif_dmabuf_read(ErlNifEnv *env, int argc, const ERL_NIF_TERM
         return enif_make_tuple2(env, ATOM_OK, empty);
     }
 
+    pthread_rwlock_rdlock(&b->io_lock);
+
     if (dmabuf_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) != 0) {
         int err = errno;
+        pthread_rwlock_unlock(&b->io_lock);
         release_dmabuf(b);
         return make_error_errno(env, err);
     }
@@ -596,6 +795,7 @@ static ERL_NIF_TERM nif_dmabuf_read(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     unsigned char *dst = enif_make_new_binary(env, (size_t)len, &out_bin);
     if (!dst) {
         (void)dmabuf_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+        pthread_rwlock_unlock(&b->io_lock);
         release_dmabuf(b);
         return make_error_atom(env, "enomem");
     }
@@ -604,6 +804,7 @@ static ERL_NIF_TERM nif_dmabuf_read(ErlNifEnv *env, int argc, const ERL_NIF_TERM
 
     int end_rc = dmabuf_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
     int end_err = errno;
+    pthread_rwlock_unlock(&b->io_lock);
     release_dmabuf(b);
 
     if (end_rc != 0) {
@@ -640,8 +841,11 @@ static ERL_NIF_TERM nif_dmabuf_write(ErlNifEnv *env, int argc, const ERL_NIF_TER
         return ATOM_OK;
     }
 
+    pthread_rwlock_wrlock(&b->io_lock);
+
     if (dmabuf_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) != 0) {
         int err = errno;
+        pthread_rwlock_unlock(&b->io_lock);
         release_dmabuf(b);
         return make_error_errno(env, err);
     }
@@ -650,6 +854,7 @@ static ERL_NIF_TERM nif_dmabuf_write(ErlNifEnv *env, int argc, const ERL_NIF_TER
 
     int end_rc = dmabuf_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     int end_err = errno;
+    pthread_rwlock_unlock(&b->io_lock);
     release_dmabuf(b);
 
     if (end_rc != 0) {
@@ -675,8 +880,11 @@ static ERL_NIF_TERM nif_dmabuf_fill_byte(ErlNifEnv *env, int argc, const ERL_NIF
         return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
     }
 
+    pthread_rwlock_wrlock(&b->io_lock);
+
     if (dmabuf_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) != 0) {
         int err = errno;
+        pthread_rwlock_unlock(&b->io_lock);
         release_dmabuf(b);
         return make_error_errno(env, err);
     }
@@ -685,6 +893,7 @@ static ERL_NIF_TERM nif_dmabuf_fill_byte(ErlNifEnv *env, int argc, const ERL_NIF
 
     int end_rc = dmabuf_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     int end_err = errno;
+    pthread_rwlock_unlock(&b->io_lock);
     release_dmabuf(b);
 
     if (end_rc != 0) {
@@ -709,8 +918,11 @@ static ERL_NIF_TERM nif_dmabuf_fill_u32(ErlNifEnv *env, int argc, const ERL_NIF_
         return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
     }
 
+    pthread_rwlock_wrlock(&b->io_lock);
+
     if (dmabuf_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) != 0) {
         int err = errno;
+        pthread_rwlock_unlock(&b->io_lock);
         release_dmabuf(b);
         return make_error_errno(env, err);
     }
@@ -728,6 +940,7 @@ static ERL_NIF_TERM nif_dmabuf_fill_u32(ErlNifEnv *env, int argc, const ERL_NIF_
 
     int end_rc = dmabuf_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     int end_err = errno;
+    pthread_rwlock_unlock(&b->io_lock);
     release_dmabuf(b);
 
     if (end_rc != 0) {
@@ -770,57 +983,127 @@ static ERL_NIF_TERM nif_dmabuf_close(ErlNifEnv *env, int argc, const ERL_NIF_TER
 /* Allwinner G2D validation & NIFs                                           */
 /* ========================================================================= */
 
-static int g2d_format_min_bytes(uint32_t fmt, uint32_t width, uint32_t height, uint64_t *bytes_out) {
+static int g2d_format_is_rgb(uint32_t fmt) {
+    return fmt <= G2D_FORMAT_BGRA1010102;
+}
+
+static int valid_align_val(uint32_t a) {
+    return a == 0u || (a <= 4096u && (a & (a - 1u)) == 0u);
+}
+
+static int align_up_u64(uint64_t v, uint32_t a, uint64_t *out) {
+    if (a == 0u) {
+        *out = v;
+        return 1;
+    }
+    uint64_t add = (uint64_t)a - 1ULL;
+    if (v > UINT64_MAX - add) {
+        return 0;
+    }
+    *out = ((v + add) / (uint64_t)a) * (uint64_t)a;
+    return 1;
+}
+
+static int g2d_format_min_bytes(uint32_t fmt, uint32_t width, uint32_t height,
+                                const uint32_t align[3], uint64_t *bytes_out) {
     if (width < SUNXI_CEDAR_G2D_MIN_DIM || width > SUNXI_CEDAR_G2D_MAX_DIM ||
         height < SUNXI_CEDAR_G2D_MIN_DIM || height > SUNXI_CEDAR_G2D_MAX_DIM) {
         return 0;
     }
 
-    uint64_t pixels = (uint64_t)width * (uint64_t)height;
+    uint64_t s0 = 0, s1 = 0, s2 = 0;
 
     if (fmt <= G2D_FORMAT_BGRX8888 ||
         (fmt >= G2D_FORMAT_ARGB2101010 && fmt <= G2D_FORMAT_BGRA1010102)) {
-        if (pixels > UINT64_MAX / 4ULL) return 0;
-        *bytes_out = pixels * 4ULL;
+        if (!align_up_u64((uint64_t)width * 4ULL, align[0], &s0)) return 0;
+        if (s0 > UINT64_MAX / (uint64_t)height) return 0;
+        *bytes_out = s0 * (uint64_t)height;
         return 1;
     }
 
     if (fmt == G2D_FORMAT_RGB888 || fmt == G2D_FORMAT_BGR888) {
-        if (pixels > UINT64_MAX / 3ULL) return 0;
-        *bytes_out = pixels * 3ULL;
+        if (!align_up_u64((uint64_t)width * 3ULL, align[0], &s0)) return 0;
+        if (s0 > UINT64_MAX / (uint64_t)height) return 0;
+        *bytes_out = s0 * (uint64_t)height;
         return 1;
     }
 
     if (fmt >= G2D_FORMAT_RGB565 && fmt <= G2D_FORMAT_BGRA5551) {
-        if (pixels > UINT64_MAX / 2ULL) return 0;
-        *bytes_out = pixels * 2ULL;
+        if (!align_up_u64((uint64_t)width * 2ULL, align[0], &s0)) return 0;
+        if (s0 > UINT64_MAX / (uint64_t)height) return 0;
+        *bytes_out = s0 * (uint64_t)height;
         return 1;
     }
 
-    if (fmt >= G2D_FORMAT_IYUV422_V0Y1U0Y0 && fmt <= G2D_FORMAT_YUV422_PLANAR) {
+    if (fmt >= G2D_FORMAT_IYUV422_V0Y1U0Y0 && fmt <= G2D_FORMAT_IYUV422_Y1U0Y0V0) {
         if ((width & 1u) != 0) return 0;
-        if (pixels > UINT64_MAX / 2ULL) return 0;
-        *bytes_out = pixels * 2ULL;
+        if (!align_up_u64((uint64_t)width * 2ULL, align[0], &s0)) return 0;
+        if (s0 > UINT64_MAX / (uint64_t)height) return 0;
+        *bytes_out = s0 * (uint64_t)height;
         return 1;
     }
 
-    if (fmt >= G2D_FORMAT_YUV420UVC_V1U1V0U0 && fmt <= G2D_FORMAT_YUV420_PLANAR) {
+    if (fmt == G2D_FORMAT_YUV422UVC_V1U1V0U0 || fmt == G2D_FORMAT_YUV422UVC_U1V1U0V0) {
+        if ((width & 1u) != 0) return 0;
+        if (!align_up_u64((uint64_t)width, align[0], &s0)) return 0;
+        if (!align_up_u64((uint64_t)width, align[1], &s1)) return 0;
+        if (s0 > UINT64_MAX - s1) return 0;
+        uint64_t row = s0 + s1;
+        if (row > UINT64_MAX / (uint64_t)height) return 0;
+        *bytes_out = row * (uint64_t)height;
+        return 1;
+    }
+
+    if (fmt == G2D_FORMAT_YUV422_PLANAR) {
+        if ((width & 1u) != 0) return 0;
+        if (!align_up_u64((uint64_t)width, align[0], &s0)) return 0;
+        if (!align_up_u64((uint64_t)(width / 2u), align[1], &s1)) return 0;
+        if (!align_up_u64((uint64_t)(width / 2u), align[2], &s2)) return 0;
+        if (s0 > UINT64_MAX - s1 || s0 + s1 > UINT64_MAX - s2) return 0;
+        uint64_t row = s0 + s1 + s2;
+        if (row > UINT64_MAX / (uint64_t)height) return 0;
+        *bytes_out = row * (uint64_t)height;
+        return 1;
+    }
+
+    if (fmt == G2D_FORMAT_YUV420UVC_V1U1V0U0 || fmt == G2D_FORMAT_YUV420UVC_U1V1U0V0) {
         if ((width & 1u) != 0 || (height & 1u) != 0) return 0;
-        if (pixels > UINT64_MAX / 3ULL) return 0;
-        *bytes_out = (pixels * 3ULL) / 2ULL;
+        if (!align_up_u64((uint64_t)width, align[0], &s0)) return 0;
+        if (!align_up_u64((uint64_t)width, align[1], &s1)) return 0;
+        if (s0 > UINT64_MAX / (uint64_t)height) return 0;
+        uint64_t y_bytes = s0 * (uint64_t)height;
+        uint64_t uv_bytes = s1 * (uint64_t)(height / 2u);
+        if (y_bytes > UINT64_MAX - uv_bytes) return 0;
+        *bytes_out = y_bytes + uv_bytes;
+        return 1;
+    }
+
+    if (fmt == G2D_FORMAT_YUV420_PLANAR) {
+        if ((width & 1u) != 0 || (height & 1u) != 0) return 0;
+        if (!align_up_u64((uint64_t)width, align[0], &s0)) return 0;
+        if (!align_up_u64((uint64_t)(width / 2u), align[1], &s1)) return 0;
+        if (!align_up_u64((uint64_t)(width / 2u), align[2], &s2)) return 0;
+        if (s0 > UINT64_MAX / (uint64_t)height) return 0;
+        uint64_t y_bytes = s0 * (uint64_t)height;
+        uint64_t u_bytes = s1 * (uint64_t)(height / 2u);
+        uint64_t v_bytes = s2 * (uint64_t)(height / 2u);
+        if (y_bytes > UINT64_MAX - u_bytes || y_bytes + u_bytes > UINT64_MAX - v_bytes) return 0;
+        *bytes_out = y_bytes + u_bytes + v_bytes;
         return 1;
     }
 
     if (fmt == G2D_FORMAT_Y8) {
-        *bytes_out = pixels;
+        if (!align_up_u64((uint64_t)width, align[0], &s0)) return 0;
+        if (s0 > UINT64_MAX / (uint64_t)height) return 0;
+        *bytes_out = s0 * (uint64_t)height;
         return 1;
     }
 
     return 0;
 }
 
-static int validate_clip_rect(const g2d_rect *r, uint32_t width, uint32_t height) {
-    if (r->x < 0 || r->y < 0 || r->w == 0 || r->h == 0) {
+static int validate_clip_rect(const g2d_rect *r, uint32_t fmt, uint32_t width, uint32_t height) {
+    if (r->x < 0 || r->y < 0 || r->w < SUNXI_CEDAR_G2D_MIN_DIM || r->h < SUNXI_CEDAR_G2D_MIN_DIM) {
         return 0;
     }
     if ((uint64_t)(uint32_t)r->x + (uint64_t)r->w > (uint64_t)width) {
@@ -828,6 +1111,16 @@ static int validate_clip_rect(const g2d_rect *r, uint32_t width, uint32_t height
     }
     if ((uint64_t)(uint32_t)r->y + (uint64_t)r->h > (uint64_t)height) {
         return 0;
+    }
+    if (fmt >= G2D_FORMAT_IYUV422_V0Y1U0Y0 && fmt <= G2D_FORMAT_YUV422_PLANAR) {
+        if (((uint32_t)r->x & 1u) != 0 || (r->w & 1u) != 0) {
+            return 0;
+        }
+    } else if (fmt >= G2D_FORMAT_YUV420UVC_V1U1V0U0 && fmt <= G2D_FORMAT_YUV420_PLANAR) {
+        if (((uint32_t)r->x & 1u) != 0 || ((uint32_t)r->y & 1u) != 0 ||
+            (r->w & 1u) != 0 || (r->h & 1u) != 0) {
+            return 0;
+        }
     }
     return 1;
 }
@@ -853,6 +1146,7 @@ static int parse_rect_term(ErlNifEnv *env, ERL_NIF_TERM term, g2d_rect *out) {
 
 typedef struct {
     sunxi_dmabuf_t *pinned_buf;
+    int             owned_dup_fd;
     int             fd;
     g2d_image_enh   img;
 } g2d_bound_surface_t;
@@ -862,13 +1156,18 @@ static void release_bound_surface(g2d_bound_surface_t *s) {
         release_dmabuf(s->pinned_buf);
         s->pinned_buf = NULL;
     }
+    if (s->owned_dup_fd >= 0) {
+        close(s->owned_dup_fd);
+        s->owned_dup_fd = -1;
+    }
     s->fd = -1;
 }
 
 /*
  * Surface tuple layout:
  *   {{:dmabuf, ref} | {:fd, int_fd}, format_u32, width_u32, height_u32,
- *    gamut_u32, color_range_u32, alpha_u8, alpha_mode_u32}
+ *    gamut_u32, color_range_u32, alpha_u8, alpha_mode_u32,
+ *    {align0_u32, align1_u32, align2_u32}, bpremul_u32}
  */
 static int bind_g2d_surface(ErlNifEnv *env,
                             ERL_NIF_TERM surf_term,
@@ -876,36 +1175,49 @@ static int bind_g2d_surface(ErlNifEnv *env,
                             g2d_bound_surface_t *out,
                             const char **err_atom) {
     memset(out, 0, sizeof(*out));
+    out->owned_dup_fd = -1;
     out->fd = -1;
     *err_atom = "invalid_surface";
 
     int arity = 0;
     const ERL_NIF_TERM *e = NULL;
-    unsigned int fmt = 0, width = 0, height = 0, gamut = 0, range = 0, alpha = 0, alpha_mode = 0;
-    if (!enif_get_tuple(env, surf_term, &arity, &e) || arity != 8 ||
+    unsigned int fmt = 0, width = 0, height = 0, gamut = 0, range = 0;
+    unsigned int alpha = 0, alpha_mode = 0, bpremul = 0;
+    int align_arity = 0;
+    const ERL_NIF_TERM *ae = NULL;
+    unsigned int a0 = 0, a1 = 0, a2 = 0;
+
+    if (!enif_get_tuple(env, surf_term, &arity, &e) || arity != 10 ||
         !enif_get_uint(env, e[1], &fmt) ||
         !enif_get_uint(env, e[2], &width) ||
         !enif_get_uint(env, e[3], &height) ||
         !enif_get_uint(env, e[4], &gamut) ||
         !enif_get_uint(env, e[5], &range) ||
         !enif_get_uint(env, e[6], &alpha) ||
-        !enif_get_uint(env, e[7], &alpha_mode)) {
+        !enif_get_uint(env, e[7], &alpha_mode) ||
+        !enif_get_tuple(env, e[8], &align_arity, &ae) || align_arity != 3 ||
+        !enif_get_uint(env, ae[0], &a0) ||
+        !enif_get_uint(env, ae[1], &a1) ||
+        !enif_get_uint(env, ae[2], &a2) ||
+        !enif_get_uint(env, e[9], &bpremul)) {
         return 0;
     }
 
     if (gamut > G2D_BT2020 || range > COLOR_RANGE_16_235 || alpha > 255u ||
-        alpha_mode > G2D_MIXER_ALPHA) {
+        alpha_mode > G2D_MIXER_ALPHA || bpremul > 1u ||
+        !valid_align_val(a0) || !valid_align_val(a1) || !valid_align_val(a2)) {
         *err_atom = "invalid_options";
         return 0;
     }
 
+    uint32_t align[3] = { (uint32_t)a0, (uint32_t)a1, (uint32_t)a2 };
     uint64_t req_bytes = 0;
-    if (!g2d_format_min_bytes(fmt, width, height, &req_bytes)) {
+    if (!g2d_format_min_bytes(fmt, width, height, align, &req_bytes)) {
         *err_atom = "invalid_dimensions";
         return 0;
     }
 
-    if (!validate_clip_rect(clip_rect, width, height)) {
+    if (!validate_clip_rect(clip_rect, fmt, width, height)) {
         *err_atom = "invalid_rect";
         return 0;
     }
@@ -938,27 +1250,46 @@ static int bind_g2d_surface(ErlNifEnv *env,
         out->pinned_buf = buf;
     } else if (enif_is_identical(be[0], ATOM_FD)) {
         int ext_fd = -1;
-        if (!enif_get_int(env, be[1], &ext_fd) || ext_fd < 0) {
+        if (!enif_get_int(env, be[1], &ext_fd) || ext_fd <= 2) {
             *err_atom = "invalid_dmabuf";
             return 0;
         }
-        off_t orig = lseek(ext_fd, 0, SEEK_CUR);
-        off_t end = lseek(ext_fd, 0, SEEK_END);
-        if (end < 0) {
+        int dup_fd = fcntl(ext_fd, F_DUPFD_CLOEXEC, 3);
+        if (dup_fd < 0) {
             *err_atom = "invalid_dmabuf";
             return 0;
         }
-        if (orig >= 0) {
-            (void)lseek(ext_fd, orig, SEEK_SET);
+        struct statfs sfs;
+        if (fstatfs(dup_fd, &sfs) != 0 || (uint64_t)sfs.f_type != (uint64_t)DMA_BUF_FS_MAGIC) {
+            close(dup_fd);
+            *err_atom = "invalid_dmabuf";
+            return 0;
+        }
+        struct stat st;
+        if (fstat(dup_fd, &st) == 0 && st.st_size > 0) {
+            actual_size = (uint64_t)st.st_size;
         } else {
-            (void)lseek(ext_fd, 0, SEEK_SET);
+            off_t orig = lseek(dup_fd, 0, SEEK_CUR);
+            off_t end = lseek(dup_fd, 0, SEEK_END);
+            if (end <= 0) {
+                close(dup_fd);
+                *err_atom = "invalid_dmabuf";
+                return 0;
+            }
+            if (orig >= 0) {
+                (void)lseek(dup_fd, orig, SEEK_SET);
+            } else {
+                (void)lseek(dup_fd, 0, SEEK_SET);
+            }
+            actual_size = (uint64_t)end;
         }
-        actual_size = (uint64_t)end;
         if (actual_size < req_bytes) {
+            close(dup_fd);
             *err_atom = "buffer_too_small";
             return 0;
         }
-        fd = ext_fd;
+        out->owned_dup_fd = dup_fd;
+        fd = dup_fd;
     } else {
         *err_atom = "invalid_dmabuf";
         return 0;
@@ -970,9 +1301,12 @@ static int bind_g2d_surface(ErlNifEnv *env,
     out->img.format = (g2d_fmt_enh)fmt;
     out->img.width = width;
     out->img.height = height;
+    out->img.align[0] = align[0];
+    out->img.align[1] = align[1];
+    out->img.align[2] = align[2];
     out->img.clip_rect = *clip_rect;
     out->img.gamut = (g2d_color_gmt)gamut;
-    out->img.bpremul = 0;
+    out->img.bpremul = (int)bpremul;
     out->img.alpha = (uint8_t)alpha;
     out->img.mode = (g2d_alpha_mode_enh)alpha_mode;
     out->img.fd = fd;
@@ -986,7 +1320,8 @@ static ERL_NIF_TERM nif_g2d_open(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
         return enif_make_badarg(env);
     }
     char path[PATH_MAX];
-    if (!get_path_arg(env, argv[0], path, sizeof(path))) {
+    if (!get_path_arg(env, argv[0], path, sizeof(path)) ||
+        !validate_device_path(path, "/dev/g2d", 0)) {
         return make_error_atom(env, "invalid_path");
     }
 
@@ -1004,6 +1339,7 @@ static ERL_NIF_TERM nif_g2d_open(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
         return make_error_atom(env, "enomem");
     }
     memset(g, 0, sizeof(*g));
+    g->fd = -1;
     if (pthread_mutex_init(&g->lock, NULL) != 0) {
         close(fd);
         enif_release_resource(g);
@@ -1099,8 +1435,14 @@ static ERL_NIF_TERM nif_g2d_fill_rect(ErlNifEnv *env, int argc, const ERL_NIF_TE
     fill.dst_image_h.bbuff = 1;
     fill.dst_image_h.use_phy_addr = 0;
 
+    if (dst.pinned_buf) {
+        pthread_rwlock_wrlock(&dst.pinned_buf->io_lock);
+    }
     int rc = retry_ioctl(g2d_fd, G2D_CMD_FILLRECT_H, &fill);
     int err = errno;
+    if (dst.pinned_buf) {
+        pthread_rwlock_unlock(&dst.pinned_buf->io_lock);
+    }
     release_g2d(g);
     release_bound_surface(&dst);
 
@@ -1111,16 +1453,20 @@ static ERL_NIF_TERM nif_g2d_fill_rect(ErlNifEnv *env, int argc, const ERL_NIF_TE
 }
 
 static int valid_blt_flag_h(uint32_t flag_h) {
-    uint32_t allowed = G2D_ROT_90 | G2D_ROT_180 | G2D_ROT_270 | G2D_ROT_0 | G2D_ROT_H | G2D_ROT_V;
-    if ((flag_h & ~allowed) != 0) {
-        return 0;
+    switch (flag_h) {
+        case 0u:
+        case G2D_ROT_0:
+        case G2D_ROT_90:
+        case G2D_ROT_180:
+        case G2D_ROT_270:
+        case G2D_ROT_H:
+        case G2D_ROT_V:
+        case SUNXI_G2D_ROT_90_H:
+        case SUNXI_G2D_ROT_90_V:
+            return 1;
+        default:
+            return 0;
     }
-    uint32_t rot = flag_h & 0x0F00u;
-    if (rot != 0 && rot != G2D_ROT_90 && rot != G2D_ROT_180 &&
-        rot != G2D_ROT_270 && rot != G2D_ROT_0) {
-        return 0;
-    }
-    return 1;
 }
 
 static ERL_NIF_TERM nif_g2d_blit(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -1149,6 +1495,29 @@ static ERL_NIF_TERM nif_g2d_blit(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
         return make_error_atom(env, err_atom);
     }
 
+    if (flag_h != 0u) {
+        if (src.img.format != dst.img.format) {
+            release_bound_surface(&dst);
+            release_bound_surface(&src);
+            return make_error_atom(env, "invalid_options");
+        }
+        int swaps_axes = (flag_h == G2D_ROT_90 || flag_h == G2D_ROT_270 ||
+                          flag_h == SUNXI_G2D_ROT_90_H || flag_h == SUNXI_G2D_ROT_90_V);
+        if (swaps_axes) {
+            if (dst_rect.w != src_rect.h || dst_rect.h != src_rect.w) {
+                release_bound_surface(&dst);
+                release_bound_surface(&src);
+                return make_error_atom(env, "invalid_dimensions");
+            }
+        } else {
+            if (dst_rect.w != src_rect.w || dst_rect.h != src_rect.h) {
+                release_bound_surface(&dst);
+                release_bound_surface(&src);
+                return make_error_atom(env, "invalid_dimensions");
+            }
+        }
+    }
+
     int g2d_fd = -1;
     if (!acquire_g2d(g, &g2d_fd)) {
         release_bound_surface(&dst);
@@ -1166,8 +1535,10 @@ static ERL_NIF_TERM nif_g2d_blit(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
     blt.dst_image_h.bbuff = 1;
     blt.dst_image_h.use_phy_addr = 0;
 
+    lock_two_dmabufs(src.pinned_buf, dst.pinned_buf);
     int rc = retry_ioctl(g2d_fd, G2D_CMD_BITBLT_H, &blt);
     int err = errno;
+    unlock_two_dmabufs(src.pinned_buf, dst.pinned_buf);
     release_g2d(g);
     release_bound_surface(&dst);
     release_bound_surface(&src);
@@ -1194,10 +1565,18 @@ static ERL_NIF_TERM nif_g2d_blend(ErlNifEnv *env, int argc, const ERL_NIF_TERM a
         return make_error_atom(env, "invalid_options");
     }
 
+    if (src_rect.w != dst_rect.w || src_rect.h != dst_rect.h) {
+        return make_error_atom(env, "invalid_rect");
+    }
+
     g2d_bound_surface_t src, dst;
     const char *err_atom = NULL;
     if (!bind_g2d_surface(env, argv[1], &src_rect, &src, &err_atom)) {
         return make_error_atom(env, err_atom);
+    }
+    if (!g2d_format_is_rgb((uint32_t)src.img.format)) {
+        release_bound_surface(&src);
+        return make_error_atom(env, "invalid_options");
     }
     if (!bind_g2d_surface(env, argv[2], &dst_rect, &dst, &err_atom)) {
         release_bound_surface(&src);
@@ -1225,8 +1604,10 @@ static ERL_NIF_TERM nif_g2d_blend(ErlNifEnv *env, int argc, const ERL_NIF_TERM a
     bld.src_image[1].bbuff = 1;
     bld.src_image[1].use_phy_addr = 0;
 
+    lock_two_dmabufs(src.pinned_buf, dst.pinned_buf);
     int rc = retry_ioctl(g2d_fd, G2D_CMD_BLD_H, &bld);
     int err = errno;
+    unlock_two_dmabufs(src.pinned_buf, dst.pinned_buf);
     release_g2d(g);
     release_bound_surface(&dst);
     release_bound_surface(&src);
@@ -1282,6 +1663,11 @@ static ERL_NIF_TERM nif_dma_heap_alloc(ErlNifEnv *env, int argc, const ERL_NIF_T
 }
 
 static ERL_NIF_TERM nif_dmabuf_fd(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; (void)argv;
+    return make_unsupported(env);
+}
+
+static ERL_NIF_TERM nif_dmabuf_dup_fd(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; (void)argv;
     return make_unsupported(env);
 }
@@ -1391,12 +1777,16 @@ static ErlNifFunc nif_funcs[] = {
     {"dma_heap_close", 1, nif_dma_heap_close, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"dma_heap_alloc", 2, nif_dma_heap_alloc, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"dmabuf_fd", 1, nif_dmabuf_fd, 0},
+    {"dmabuf_dup_fd", 1, nif_dmabuf_dup_fd, 0},
     {"dmabuf_size", 1, nif_dmabuf_size, 0},
     {"dmabuf_read", 3, nif_dmabuf_read, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"dmabuf_write", 3, nif_dmabuf_write, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"dmabuf_fill_byte", 2, nif_dmabuf_fill_byte, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"dmabuf_fill_u32", 2, nif_dmabuf_fill_u32, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"dmabuf_close", 1, nif_dmabuf_close, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"close_raw_fd", 1, nif_close_raw_fd, 0},
+    {"unix_peer_cred", 1, nif_unix_peer_cred, 0},
+    {"unix_euid", 0, nif_unix_euid, 0},
     {"g2d_open", 1, nif_g2d_open, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"g2d_close", 1, nif_g2d_close, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"g2d_version", 1, nif_g2d_version, ERL_NIF_DIRTY_JOB_IO_BOUND},

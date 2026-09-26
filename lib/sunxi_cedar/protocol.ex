@@ -38,12 +38,14 @@ defmodule SunxiCedar.Protocol do
   def dec_codec_code(:hevc), do: {:ok, 2}
   def dec_codec_code(:h265), do: {:ok, 2}
   def dec_codec_code(:mjpeg), do: {:ok, 3}
+  def dec_codec_code(:jpeg), do: {:ok, 3}
   def dec_codec_code(:vp8), do: {:ok, 4}
   def dec_codec_code(:vp9), do: {:ok, 5}
   def dec_codec_code(_), do: :error
 
   @spec dec_format_code(atom()) :: {:ok, pos_integer()} | :error
   def dec_format_code(:yuv420p), do: {:ok, 1}
+  def dec_format_code(:i420), do: {:ok, 1}
   def dec_format_code(:nv12), do: {:ok, 2}
   def dec_format_code(_), do: :error
 
@@ -205,7 +207,7 @@ defmodule SunxiCedar.Protocol do
   end
 
   defp decode_ok_payload(op, <<count::unsigned-big-32, rest::binary>>, _ctx)
-       when op in [:dec_push, :dec_flush] do
+       when op in [:dec_push, :dec_flush] and count <= 64 do
     decode_frames(rest, count, [])
   end
 
@@ -250,7 +252,8 @@ defmodule SunxiCedar.Protocol do
          remaining,
          acc
        )
-       when remaining > 0 do
+       when remaining > 0 and w >= 2 and w <= 8192 and h >= 2 and h <= 8192 and
+              rem(w, 2) == 0 and rem(h, 2) == 0 and data_len == div(w * h * 3, 2) do
     case dec_format_atom(fmt) do
       {:ok, fmt_atom} ->
         frame = %Frame{
@@ -288,6 +291,7 @@ defmodule SunxiCedar.Protocol do
   defp error_reason(11), do: :out_of_memory
   defp error_reason(12), do: :not_supported
   defp error_reason(13), do: :invalid_size
+  defp error_reason(14), do: :dmabuf_desync
   defp error_reason(_), do: :malformed_response
 
   defp stage_atom(0), do: :none

@@ -36,12 +36,17 @@ defmodule SunxiCedar.NIF do
   def dma_heap_alloc(_heap, _size), do: :erlang.nif_error(:nif_not_loaded)
 
   def dmabuf_fd(_buf), do: :erlang.nif_error(:nif_not_loaded)
+  def dmabuf_dup_fd(_buf), do: :erlang.nif_error(:nif_not_loaded)
   def dmabuf_size(_buf), do: :erlang.nif_error(:nif_not_loaded)
   def dmabuf_read(_buf, _offset, _len), do: :erlang.nif_error(:nif_not_loaded)
   def dmabuf_write(_buf, _offset, _iodata), do: :erlang.nif_error(:nif_not_loaded)
   def dmabuf_fill_byte(_buf, _byte), do: :erlang.nif_error(:nif_not_loaded)
   def dmabuf_fill_u32(_buf, _pattern), do: :erlang.nif_error(:nif_not_loaded)
   def dmabuf_close(_buf), do: :erlang.nif_error(:nif_not_loaded)
+
+  def close_raw_fd(_fd), do: :erlang.nif_error(:nif_not_loaded)
+  def unix_peer_cred(_os_fd), do: :erlang.nif_error(:nif_not_loaded)
+  def unix_euid, do: :erlang.nif_error(:nif_not_loaded)
 
   def g2d_open(_path), do: :erlang.nif_error(:nif_not_loaded)
   def g2d_close(_g2d), do: :erlang.nif_error(:nif_not_loaded)

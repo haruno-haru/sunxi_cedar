@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -31,11 +32,16 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __linux__
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/vfs.h>
+#ifndef DMA_BUF_FS_MAGIC
+#define DMA_BUF_FS_MAGIC 0x444d4142u
+#endif
 #if defined(__has_include)
 #if __has_include(<linux/dma-buf.h>)
 #include <linux/dma-buf.h>
@@ -57,17 +63,24 @@ struct dma_buf_sync {
 #include "cedar_abi.h"
 
 /* Protocol and resource limits */
-#define CEDAR_PROTOCOL_VERSION    1u
-#define CEDAR_MAX_FRAME_BYTES     (64u * 1024u * 1024u)
-#define CEDAR_REQ_SHRINK_BYTES    (4u * 1024u * 1024u)
-#define CEDAR_MAX_DECODERS        16u
-#define CEDAR_MAX_ENCODERS        16u
-#define CEDAR_MAX_DL_HANDLES      6u
-#define CEDAR_MAX_DECODE_ITERS    64u
-#define CEDAR_MAX_DIM             8192u
-#define CEDAR_MIN_ENC_DIM         16u
-#define CEDAR_MAX_ENC_DIM         4096u
-#define CEDAR_DEFAULT_VBV_SIZE    (4u * 1024u * 1024u)
+#define CEDAR_PROTOCOL_VERSION       1u
+#define CEDAR_MAX_FRAME_BYTES        (64u * 1024u * 1024u)
+#define CEDAR_REQ_SHRINK_BYTES       (4u * 1024u * 1024u)
+#define CEDAR_MAX_DECODERS           16u
+#define CEDAR_MAX_ENCODERS           16u
+#define CEDAR_MAX_DL_HANDLES         16u
+#define CEDAR_MAX_DECODE_ITERS       64u
+#define CEDAR_MAX_EOS_DECODE_ITERS   256u
+#define CEDAR_MAX_FRAMES_PER_RESP    64u
+#define CEDAR_MAX_DIM                8192u
+#define CEDAR_MIN_ENC_DIM            16u
+#define CEDAR_MAX_ENC_DIM            4096u
+#define CEDAR_DEFAULT_VBV_SIZE       (4u * 1024u * 1024u)
+#define CEDAR_FD_RECV_TIMEOUT_MS     10000ULL
+#define CEDAR_FD_POLL_SLICE_MS       250
+#define CEDAR_EOS_FLUSH_DEADLINE_MS  10000ULL
+#define CEDAR_DMABUF_SYNC_MAX_EAGAIN 32
+#define CEDAR_WIRE_FRAME_HDR_BYTES   22u
 
 /* Request opcodes */
 enum {
@@ -99,7 +112,8 @@ enum {
     RES_ERR_DMABUF_FAILED     = 10,
     RES_ERR_OUT_OF_MEMORY     = 11,
     RES_ERR_NOT_SUPPORTED     = 12,
-    RES_ERR_INVALID_SIZE      = 13
+    RES_ERR_INVALID_SIZE      = 13,
+    RES_ERR_DMABUF_DESYNC     = 14
 };
 
 /* Error stage codes */
@@ -161,6 +175,8 @@ typedef struct {
     fn_DecodeVideoStream_t        DecodeVideoStream;
     fn_RequestPicture_t           RequestPicture;
     fn_ReturnPicture_t            ReturnPicture;
+    fn_VideoStreamDataSize_t      VideoStreamDataSize;
+    fn_ValidPictureNum_t          ValidPictureNum;
     fn_DestroyVideoDecoder_t      DestroyVideoDecoder;
 
     fn_VideoEncCreate_t             VideoEncCreate;
@@ -228,6 +244,24 @@ static volatile sig_atomic_t g_terminate_requested = 0;
 static void handle_terminate_signal(int sig) {
     (void)sig;
     g_terminate_requested = 1;
+}
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void sleep_ms(long ms) {
+    if (ms <= 0 || g_terminate_requested) {
+        return;
+    }
+    struct timespec req;
+    req.tv_sec = ms / 1000L;
+    req.tv_nsec = (ms % 1000L) * 1000000L;
+    (void)nanosleep(&req, NULL);
 }
 
 /* ========================================================================= */
@@ -523,91 +557,198 @@ static int connect_fd_socket(const char *path, bool use_stream) {
     }
 }
 
-static bool recv_single_fd(int fd_sock, uint32_t expected_req_id, int *out_fd,
-                           char *err_msg, size_t err_msg_size) {
+static int wait_fd_readable(int fd, uint64_t deadline_ms) {
+    for (;;) {
+        if (g_terminate_requested) {
+            errno = EINTR;
+            return -1;
+        }
+        uint64_t now = monotonic_ms();
+        if (now >= deadline_ms) {
+            errno = ETIMEDOUT;
+            return 0;
+        }
+        uint64_t rem = deadline_ms - now;
+        int slice = rem > (uint64_t)CEDAR_FD_POLL_SLICE_MS
+                        ? CEDAR_FD_POLL_SLICE_MS
+                        : (int)rem;
+        if (slice <= 0) {
+            slice = 1;
+        }
+        struct pollfd pfd;
+        memset(&pfd, 0, sizeof(pfd));
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int prc = poll(&pfd, 1, slice);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (prc == 0) {
+            continue;
+        }
+        if ((pfd.revents & POLLNVAL) != 0) {
+            errno = EBADF;
+            return -1;
+        }
+        return 1;
+    }
+}
+
+static void collect_cmsg_fds(const struct msghdr *msg, int rx_fds[4],
+                             size_t *received, bool *extra_fds) {
+    if (msg->msg_controllen == 0 || msg->msg_control == NULL) {
+        return;
+    }
+    const unsigned char *ctrl_base = (const unsigned char *)msg->msg_control;
+    const unsigned char *ctrl_end = ctrl_base + (size_t)msg->msg_controllen;
+
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR((struct msghdr *)msg);
+         cmsg != NULL;
+         cmsg = CMSG_NXTHDR((struct msghdr *)msg, cmsg)) {
+        if (cmsg->cmsg_len < CMSG_LEN(0)) {
+            continue;
+        }
+        const unsigned char *cmsg_start = (const unsigned char *)cmsg;
+        if (cmsg_start < ctrl_base || cmsg_start >= ctrl_end) {
+            break;
+        }
+        size_t avail = (size_t)(ctrl_end - cmsg_start);
+        size_t clamped_len = (size_t)cmsg->cmsg_len < avail
+                                 ? (size_t)cmsg->cmsg_len
+                                 : avail;
+        if (clamped_len < (size_t)CMSG_LEN(0)) {
+            continue;
+        }
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            size_t data_len = clamped_len - (size_t)CMSG_LEN(0);
+            size_t n_fds = data_len / sizeof(int);
+            const unsigned char *src = CMSG_DATA(cmsg);
+            if (src >= ctrl_end) {
+                continue;
+            }
+            size_t max_fds = (size_t)(ctrl_end - src) / sizeof(int);
+            if (n_fds > max_fds) {
+                n_fds = max_fds;
+            }
+            for (size_t i = 0; i < n_fds; i++) {
+                int fd_val = -1;
+                memcpy(&fd_val, src + i * sizeof(int), sizeof(int));
+                if (fd_val >= 0) {
+#ifndef MSG_CMSG_CLOEXEC
+                    (void)fcntl(fd_val, F_SETFD, FD_CLOEXEC);
+#endif
+                    if (*received < 4u) {
+                        rx_fds[(*received)++] = fd_val;
+                    } else {
+                        close(fd_val);
+                        *extra_fds = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static bool recv_single_fd(int fd_sock, bool is_stream, uint32_t expected_req_id,
+                           int *out_fd, char *err_msg, size_t err_msg_size) {
     *out_fd = -1;
-    uint8_t id_buf[4];
-    struct iovec iov;
-    memset(&iov, 0, sizeof(iov));
-    iov.iov_base = id_buf;
-    iov.iov_len = sizeof(id_buf);
-
-    union {
-        char buf[CMSG_SPACE(4 * sizeof(int))];
-        struct cmsghdr align;
-    } cmsg_buf;
-    memset(&cmsg_buf, 0, sizeof(cmsg_buf));
-
-    struct msghdr msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.buf;
-    msg.msg_controllen = sizeof(cmsg_buf.buf);
+    uint8_t id_buf[4] = {0, 0, 0, 0};
+    int rx_fds[4] = {-1, -1, -1, -1};
+    size_t received = 0;
+    bool extra_fds = false;
+    size_t got_bytes = 0;
 
     int recv_flags = 0;
 #ifdef MSG_CMSG_CLOEXEC
     recv_flags |= MSG_CMSG_CLOEXEC;
 #endif
 
-    ssize_t n;
-    for (;;) {
-        if (g_terminate_requested) {
-            snprintf(err_msg, err_msg_size, "Worker terminating during SCM_RIGHTS recv");
+    uint64_t deadline_ms = monotonic_ms() + CEDAR_FD_RECV_TIMEOUT_MS;
+
+    while (got_bytes < sizeof(id_buf)) {
+        int ready = wait_fd_readable(fd_sock, deadline_ms);
+        if (ready <= 0) {
+            for (size_t i = 0; i < received; i++) {
+                close(rx_fds[i]);
+            }
+            snprintf(err_msg, err_msg_size, "SCM_RIGHTS wait failed: %s",
+                     ready == 0 ? "timed out" : strerror(errno));
             return false;
         }
-        n = recvmsg(fd_sock, &msg, recv_flags);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        break;
-    }
 
-    int rx_fds[4] = {-1, -1, -1, -1};
-    size_t received = 0;
+        struct iovec iov;
+        memset(&iov, 0, sizeof(iov));
+        iov.iov_base = id_buf + got_bytes;
+        iov.iov_len = sizeof(id_buf) - got_bytes;
 
-    if (n > 0) {
-        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-             cmsg != NULL;
-             cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-                size_t data_len = (size_t)cmsg->cmsg_len - (size_t)CMSG_LEN(0);
-                size_t n_fds = data_len / sizeof(int);
-                const unsigned char *src = CMSG_DATA(cmsg);
-                for (size_t i = 0; i < n_fds; i++) {
-                    int fd_val = -1;
-                    memcpy(&fd_val, src + i * sizeof(int), sizeof(int));
-                    if (fd_val >= 0) {
-#ifndef MSG_CMSG_CLOEXEC
-                        (void)fcntl(fd_val, F_SETFD, FD_CLOEXEC);
-#endif
-                        if (received < 4u) {
-                            rx_fds[received++] = fd_val;
-                        } else {
-                            close(fd_val);
-                        }
-                    }
+        union {
+            char buf[CMSG_SPACE(4 * sizeof(int))];
+            struct cmsghdr align;
+        } cmsg_buf;
+        memset(&cmsg_buf, 0, sizeof(cmsg_buf));
+
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.buf;
+        msg.msg_controllen = sizeof(cmsg_buf.buf);
+
+        ssize_t n;
+        for (;;) {
+            if (g_terminate_requested) {
+                for (size_t i = 0; i < received; i++) {
+                    close(rx_fds[i]);
                 }
+                snprintf(err_msg, err_msg_size, "Worker terminating during SCM_RIGHTS recv");
+                return false;
             }
+            n = recvmsg(fd_sock, &msg, recv_flags);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+
+        if (n > 0) {
+            collect_cmsg_fds(&msg, rx_fds, &received, &extra_fds);
+        }
+
+        if (n <= 0) {
+            for (size_t i = 0; i < received; i++) {
+                close(rx_fds[i]);
+            }
+            snprintf(err_msg, err_msg_size, "SCM_RIGHTS recvmsg failed: %s",
+                     n == 0 ? "socket closed" : strerror(errno));
+            return false;
+        }
+
+        if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
+            for (size_t i = 0; i < received; i++) {
+                close(rx_fds[i]);
+            }
+            snprintf(err_msg, err_msg_size,
+                     "Truncated SCM_RIGHTS packet (flags=0x%x, bytes=%zd, fds=%zu)",
+                     (unsigned int)msg.msg_flags, n, received);
+            return false;
+        }
+
+        got_bytes += (size_t)n;
+        if (!is_stream) {
+            break;
         }
     }
 
-    if (n <= 0) {
-        for (size_t i = 0; i < received; i++) {
-            close(rx_fds[i]);
-        }
-        snprintf(err_msg, err_msg_size, "SCM_RIGHTS recvmsg failed: %s",
-                 n == 0 ? "socket closed" : strerror(errno));
-        return false;
-    }
-
-    if ((msg.msg_flags & MSG_CTRUNC) || n != 4 || received != 1) {
+    if (got_bytes != sizeof(id_buf) || received != 1u || extra_fds) {
         for (size_t i = 0; i < received; i++) {
             close(rx_fds[i]);
         }
         snprintf(err_msg, err_msg_size,
-                 "Invalid SCM_RIGHTS packet (bytes=%zd, fds=%zu, trunc=%d)",
-                 n, received, (msg.msg_flags & MSG_CTRUNC) ? 1 : 0);
+                 "Invalid SCM_RIGHTS framing (bytes=%zu, fds=%zu, extra=%d)",
+                 got_bytes, received, extra_fds ? 1 : 0);
         return false;
     }
 
@@ -625,20 +766,56 @@ static bool recv_single_fd(int fd_sock, uint32_t expected_req_id, int *out_fd,
 }
 
 #ifdef __linux__
-static void try_dmabuf_sync(int fd, uint64_t flags) {
+static bool try_dmabuf_sync(int fd, uint64_t flags, bool is_dmabuf, int *err_out) {
     struct dma_buf_sync sync;
     sync.flags = flags;
-    int rc;
-    do {
-        rc = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
-    } while (rc == -1 && (errno == EINTR || errno == EAGAIN));
-    (void)rc;
+    int eagain_retries = 0;
+    for (;;) {
+        if (g_terminate_requested) {
+            if (err_out) *err_out = EINTR;
+            return false;
+        }
+        int rc = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+        if (rc == 0) {
+            return true;
+        }
+        int e = errno;
+        if (e == EINTR) {
+            continue;
+        }
+        if (e == EAGAIN) {
+            if (++eagain_retries > CEDAR_DMABUF_SYNC_MAX_EAGAIN) {
+                if (err_out) *err_out = EAGAIN;
+                return false;
+            }
+            sleep_ms(1);
+            continue;
+        }
+        if (!is_dmabuf && e == ENOTTY) {
+            return true;
+        }
+        if (err_out) *err_out = e;
+        return false;
+    }
 }
 #endif
 
 /* ========================================================================= */
 /* Dynamic CedarX library loading                                            */
 /* ========================================================================= */
+
+static const char *const k_cedar_libs[] = {
+    "libcdc_base.so",
+    "libVE.so",
+    "libMemAdapter.so",
+    "libfbm.so",
+    "libsbm.so",
+    "libvideoengine.so",
+    "libvdecoder.so",
+    "libvenc_base.so",
+    "libvenc_codec.so",
+    "libvencoder.so"
+};
 
 static void *resolve_sym_in_runtime(const cedar_runtime_t *rt, const char *name) {
     for (size_t i = 0; i < rt->handle_count; i++) {
@@ -666,22 +843,50 @@ static void close_dl_handles(cedar_runtime_t *rt) {
         }
     }
     rt->handle_count = 0;
+    rt->loaded = false;
+    rt->mem_opened = false;
+    rt->vd_plugin_added = false;
+    rt->decoder_ready = false;
+    rt->encoder_ready = false;
+    rt->memops = NULL;
+
+    rt->AddVDPlugin = NULL;
+    rt->MemAdapterGetOpsS = NULL;
+    rt->CreateVideoDecoder = NULL;
+    rt->InitializeVideoDecoder = NULL;
+    rt->RequestVideoStreamBuffer = NULL;
+    rt->SubmitVideoStreamData = NULL;
+    rt->DecodeVideoStream = NULL;
+    rt->RequestPicture = NULL;
+    rt->ReturnPicture = NULL;
+    rt->VideoStreamDataSize = NULL;
+    rt->ValidPictureNum = NULL;
+    rt->DestroyVideoDecoder = NULL;
+
+    rt->VideoEncCreate = NULL;
+    rt->VideoEncSetParameter = NULL;
+    rt->VideoEncGetParameter = NULL;
+    rt->VideoEncInit = NULL;
+    rt->AllocInputBuffer = NULL;
+    rt->GetOneAllocInputBuffer = NULL;
+    rt->FlushCacheAllocInputBuffer = NULL;
+    rt->AddOneInputBuffer = NULL;
+    rt->VideoEncodeOneFrame = NULL;
+    rt->AlreadyUsedInputBuffer = NULL;
+    rt->ReturnOneAllocInputBuffer = NULL;
+    rt->GetOneBitstreamFrame = NULL;
+    rt->FreeOneBitStreamFrame = NULL;
+    rt->ReleaseAllocInputBuffer = NULL;
+    rt->VideoEncUnInit = NULL;
+    rt->VideoEncDestroy = NULL;
 }
 
 static bool try_load_from_dir(cedar_runtime_t *rt, const char *dir,
                               char *first_err, size_t first_err_size) {
-    static const char *const libs[] = {
-        "libcdc_base.so",
-        "libVE.so",
-        "libMemAdapter.so",
-        "libvdecoder.so",
-        "libvencoder.so"
-    };
-
     size_t opened = 0;
-    for (size_t i = 0; i < sizeof(libs) / sizeof(libs[0]); i++) {
+    for (size_t i = 0; i < sizeof(k_cedar_libs) / sizeof(k_cedar_libs[0]); i++) {
         char path[PATH_MAX];
-        int w = snprintf(path, sizeof(path), "%s/%s", dir, libs[i]);
+        int w = snprintf(path, sizeof(path), "%s/%s", dir, k_cedar_libs[i]);
         if (w <= 0 || (size_t)w >= sizeof(path)) {
             continue;
         }
@@ -706,11 +911,11 @@ static bool try_load_from_dir(cedar_runtime_t *rt, const char *dir,
         }
     }
 
-    if (opened > 0) {
+    bool resolved_mem = resolve_sym_in_runtime(rt, "MemAdapterGetOpsS") != NULL;
+    if (opened > 0 && (rt->library_path[0] == '\0' || resolved_mem)) {
         snprintf(rt->library_path, sizeof(rt->library_path), "%s", dir);
-        return true;
     }
-    return false;
+    return resolved_mem;
 }
 
 static uint8_t ensure_cedar_loaded(worker_state_t *st) {
@@ -722,6 +927,7 @@ static uint8_t ensure_cedar_loaded(worker_state_t *st) {
     if (!rt->loaded) {
         rt->attempted = true;
         rt->last_error[0] = '\0';
+        rt->library_path[0] = '\0';
         char first_err[256] = {0};
 
         const char *cfg = st->configured_lib_dir[0] != '\0'
@@ -736,8 +942,12 @@ static uint8_t ensure_cedar_loaded(worker_state_t *st) {
                 (void)dlerror();
                 void *h = dlopen(cfg, RTLD_NOW | RTLD_GLOBAL);
                 if (h) {
-                    rt->handles[rt->handle_count++] = h;
-                    snprintf(rt->library_path, sizeof(rt->library_path), "%s", cfg);
+                    if (rt->handle_count < CEDAR_MAX_DL_HANDLES) {
+                        rt->handles[rt->handle_count++] = h;
+                        snprintf(rt->library_path, sizeof(rt->library_path), "%s", cfg);
+                    } else {
+                        dlclose(h);
+                    }
                 } else {
                     const char *e = dlerror();
                     if (e) {
@@ -752,22 +962,17 @@ static uint8_t ensure_cedar_loaded(worker_state_t *st) {
                 "/usr/lib/arm-linux-gnueabihf",
                 "/usr/local/lib"
             };
+            bool resolved_mem = false;
             for (size_t i = 0; i < sizeof(default_dirs) / sizeof(default_dirs[0]); i++) {
                 if (try_load_from_dir(rt, default_dirs[i], first_err, sizeof(first_err))) {
+                    resolved_mem = true;
                     break;
                 }
             }
-            if (rt->handle_count == 0) {
-                static const char *const bare_libs[] = {
-                    "libcdc_base.so",
-                    "libVE.so",
-                    "libMemAdapter.so",
-                    "libvdecoder.so",
-                    "libvencoder.so"
-                };
-                for (size_t i = 0; i < sizeof(bare_libs) / sizeof(bare_libs[0]); i++) {
+            if (!resolved_mem) {
+                for (size_t i = 0; i < sizeof(k_cedar_libs) / sizeof(k_cedar_libs[0]); i++) {
                     (void)dlerror();
-                    void *h = dlopen(bare_libs[i], RTLD_NOW | RTLD_GLOBAL);
+                    void *h = dlopen(k_cedar_libs[i], RTLD_NOW | RTLD_GLOBAL);
                     if (h) {
                         if (rt->handle_count < CEDAR_MAX_DL_HANDLES) {
                             rt->handles[rt->handle_count++] = h;
@@ -781,7 +986,9 @@ static uint8_t ensure_cedar_loaded(worker_state_t *st) {
                         }
                     }
                 }
-                if (rt->handle_count > 0) {
+                if (rt->handle_count > 0 &&
+                    (rt->library_path[0] == '\0' ||
+                     resolve_sym_in_runtime(rt, "MemAdapterGetOpsS") != NULL)) {
                     snprintf(rt->library_path, sizeof(rt->library_path), "system");
                 }
             }
@@ -803,6 +1010,8 @@ static uint8_t ensure_cedar_loaded(worker_state_t *st) {
         LOAD_CEDAR_SYM(rt, DecodeVideoStream, "DecodeVideoStream");
         LOAD_CEDAR_SYM(rt, RequestPicture, "RequestPicture");
         LOAD_CEDAR_SYM(rt, ReturnPicture, "ReturnPicture");
+        LOAD_CEDAR_SYM(rt, VideoStreamDataSize, "VideoStreamDataSize");
+        LOAD_CEDAR_SYM(rt, ValidPictureNum, "ValidPictureNum");
         LOAD_CEDAR_SYM(rt, DestroyVideoDecoder, "DestroyVideoDecoder");
 
         LOAD_CEDAR_SYM(rt, VideoEncCreate, "VideoEncCreate");
@@ -841,6 +1050,7 @@ static uint8_t ensure_cedar_loaded(worker_state_t *st) {
             rt->AllocInputBuffer && rt->GetOneAllocInputBuffer &&
             rt->FlushCacheAllocInputBuffer && rt->AddOneInputBuffer &&
             rt->VideoEncodeOneFrame && rt->AlreadyUsedInputBuffer &&
+            rt->ReturnOneAllocInputBuffer &&
             rt->GetOneBitstreamFrame && rt->FreeOneBitStreamFrame &&
             rt->ReleaseAllocInputBuffer && rt->VideoEncUnInit &&
             rt->VideoEncDestroy;
@@ -996,20 +1206,36 @@ static bool codec_requires_nv12_for_planar(uint8_t wire_codec) {
            wire_codec == WIRE_DEC_CODEC_VP9;
 }
 
-static bool append_decoded_picture(cedar_runtime_t *rt, decoder_slot_t *slot,
-                                   VideoPicture *pic, byte_buf_t *out,
-                                   char *err_msg, size_t err_msg_size) {
+typedef enum {
+    APPEND_PIC_OK = 0,
+    APPEND_PIC_LIMIT = 1,
+    APPEND_PIC_ERR = 2
+} append_pic_rc_t;
+
+static append_pic_rc_t append_decoded_picture(cedar_runtime_t *rt, decoder_slot_t *slot,
+                                              VideoPicture *pic, byte_buf_t *out,
+                                              uint32_t frame_count,
+                                              size_t *out_frame_wire_bytes,
+                                              char *err_msg, size_t err_msg_size) {
+    if (pic->ePixelFormat != CEDAR_PIX_YUV_PLANER_420 &&
+        pic->ePixelFormat != CEDAR_PIX_NV12 &&
+        pic->ePixelFormat != CEDAR_PIX_NV21) {
+        snprintf(err_msg, err_msg_size,
+                 "Unsupported decoded picture pixel format (%d)", pic->ePixelFormat);
+        return APPEND_PIC_ERR;
+    }
+
     int raw_w = pic->nWidth;
     int raw_h = pic->nHeight;
     int stride = pic->nLineStride > 0 ? pic->nLineStride : raw_w;
 
-    if (raw_w < 2 || raw_h < 2 || stride < raw_w ||
+    if (raw_w < 2 || raw_h < 2 || stride < raw_w || (stride & 1) != 0 ||
         (uint32_t)raw_w > CEDAR_MAX_DIM || (uint32_t)raw_h > CEDAR_MAX_DIM ||
         (uint32_t)stride > CEDAR_MAX_DIM * 2u) {
         snprintf(err_msg, err_msg_size,
                  "Invalid decoded picture geometry (%dx%d stride=%d)",
                  raw_w, raw_h, stride);
-        return false;
+        return APPEND_PIC_ERR;
     }
 
     int crop_x = 0;
@@ -1037,12 +1263,31 @@ static bool append_decoded_picture(cedar_runtime_t *rt, decoder_slot_t *slot,
         snprintf(err_msg, err_msg_size,
                  "Invalid decoded picture crop (%d,%d %dx%d in %dx%d)",
                  crop_x, crop_y, vis_w, vis_h, stride, raw_h);
-        return false;
+        return APPEND_PIC_ERR;
     }
 
     if (!pic->pData0 || !pic->pData1) {
         snprintf(err_msg, err_msg_size, "Decoded picture missing plane pointers");
-        return false;
+        return APPEND_PIC_ERR;
+    }
+    if (pic->ePixelFormat == CEDAR_PIX_YUV_PLANER_420 && !pic->pData2) {
+        snprintf(err_msg, err_msg_size, "Planar YUV420 picture missing V plane");
+        return APPEND_PIC_ERR;
+    }
+
+    size_t y_out_bytes = (size_t)vis_w * (size_t)vis_h;
+    size_t cw = (size_t)(vis_w / 2);
+    size_t ch = (size_t)(vis_h / 2);
+    size_t total_out_bytes = y_out_bytes + (cw * ch * 2u);
+    size_t frame_wire_bytes = (size_t)CEDAR_WIRE_FRAME_HDR_BYTES + total_out_bytes;
+
+    if (frame_wire_bytes > CEDAR_MAX_FRAME_BYTES - out->len) {
+        if (frame_count > 0) {
+            return APPEND_PIC_LIMIT;
+        }
+        snprintf(err_msg, err_msg_size,
+                 "Decoded frame (%zu bytes) exceeds maximum response size", frame_wire_bytes);
+        return APPEND_PIC_ERR;
     }
 
     size_t y_plane_src_bytes = (size_t)stride * (size_t)raw_h;
@@ -1051,19 +1296,17 @@ static bool append_decoded_picture(cedar_runtime_t *rt, decoder_slot_t *slot,
         if (pic->ePixelFormat == CEDAR_PIX_YUV_PLANER_420) {
             size_t c_bytes = (size_t)(stride / 2) * (size_t)(raw_h / 2);
             rt->memops->flush_cache(pic->pData1, (int)c_bytes);
-            if (pic->pData2) {
-                rt->memops->flush_cache(pic->pData2, (int)c_bytes);
-            }
+            rt->memops->flush_cache(pic->pData2, (int)c_bytes);
         } else {
             size_t uv_bytes = (size_t)stride * (size_t)(raw_h / 2);
             rt->memops->flush_cache(pic->pData1, (int)uv_bytes);
         }
     }
 
-    size_t y_out_bytes = (size_t)vis_w * (size_t)vis_h;
-    size_t cw = (size_t)(vis_w / 2);
-    size_t ch = (size_t)(vis_h / 2);
-    size_t total_out_bytes = y_out_bytes + (cw * ch * 2u);
+    if (!bb_reserve(out, frame_wire_bytes)) {
+        snprintf(err_msg, err_msg_size, "Out of memory encoding decoded frame");
+        return APPEND_PIC_ERR;
+    }
 
     bb_put_u32(out, (uint32_t)vis_w);
     bb_put_u32(out, (uint32_t)vis_h);
@@ -1075,7 +1318,7 @@ static bool append_decoded_picture(cedar_runtime_t *rt, decoder_slot_t *slot,
     uint8_t *dst = bb_alloc_tail(out, total_out_bytes);
     if (!dst) {
         snprintf(err_msg, err_msg_size, "Out of memory encoding decoded frame");
-        return false;
+        return APPEND_PIC_ERR;
     }
 
     /* Copy Y plane row by row */
@@ -1094,11 +1337,7 @@ static bool append_decoded_picture(cedar_runtime_t *rt, decoder_slot_t *slot,
         uint8_t *dst_u = dst_c;
         uint8_t *dst_v = dst_c + cw * ch;
 
-        if (pic->ePixelFormat == CEDAR_PIX_YUV_PLANER_420 && !slot->deinterleave_nv12) {
-            if (!pic->pData2) {
-                snprintf(err_msg, err_msg_size, "Planar YUV420 picture missing V plane");
-                return false;
-            }
+        if (pic->ePixelFormat == CEDAR_PIX_YUV_PLANER_420) {
             const uint8_t *src_u = (const uint8_t *)pic->pData1;
             const uint8_t *src_v = (const uint8_t *)pic->pData2;
             size_t c_stride = (size_t)(stride / 2);
@@ -1134,10 +1373,6 @@ static bool append_decoded_picture(cedar_runtime_t *rt, decoder_slot_t *slot,
     } else {
         /* Output NV12 */
         if (pic->ePixelFormat == CEDAR_PIX_YUV_PLANER_420) {
-            if (!pic->pData2) {
-                snprintf(err_msg, err_msg_size, "Planar YUV420 picture missing V plane");
-                return false;
-            }
             const uint8_t *src_u = (const uint8_t *)pic->pData1;
             const uint8_t *src_v = (const uint8_t *)pic->pData2;
             size_t c_stride = (size_t)(stride / 2);
@@ -1170,81 +1405,165 @@ static bool append_decoded_picture(cedar_runtime_t *rt, decoder_slot_t *slot,
         }
     }
 
-    return true;
+    if (out_frame_wire_bytes) {
+        *out_frame_wire_bytes = frame_wire_bytes;
+    }
+    return APPEND_PIC_OK;
 }
 
 static bool drain_decoder_pictures(cedar_runtime_t *rt, decoder_slot_t *slot,
-                                   byte_buf_t *frames_buf, uint32_t *frame_count,
+                                   byte_buf_t *resp, uint32_t *frame_count,
+                                   size_t *last_frame_wire_bytes, bool *hit_limit,
                                    char *err_msg, size_t err_msg_size) {
-    for (uint32_t n = 0; n < CEDAR_MAX_DECODE_ITERS; n++) {
+    while (*frame_count < CEDAR_MAX_FRAMES_PER_RESP) {
+        /*
+         * Predict projected size before calling RequestPicture so multi-frame
+         * 4K drains stop cleanly while leaving remaining pictures queued for
+         * the next push/flush call instead of discarding decoded frames.
+         */
+        if (*frame_count > 0 && *last_frame_wire_bytes > 0 &&
+            *last_frame_wire_bytes > CEDAR_MAX_FRAME_BYTES - resp->len) {
+            *hit_limit = true;
+            return true;
+        }
+
         VideoPicture *pic = rt->RequestPicture(slot->handle, 0);
         if (!pic) {
             return true;
         }
-        bool ok = append_decoded_picture(rt, slot, pic, frames_buf, err_msg, err_msg_size);
+
+        size_t wire_bytes = 0;
+        append_pic_rc_t arc = append_decoded_picture(
+            rt, slot, pic, resp, *frame_count, &wire_bytes, err_msg, err_msg_size);
         (void)rt->ReturnPicture(slot->handle, pic);
-        if (!ok) {
+
+        if (arc == APPEND_PIC_ERR) {
             return false;
         }
+        if (arc == APPEND_PIC_LIMIT) {
+            *hit_limit = true;
+            return true;
+        }
+
+        *last_frame_wire_bytes = wire_bytes;
         (*frame_count)++;
     }
+
+    *hit_limit = true;
     return true;
 }
 
 static bool run_decode_and_drain(worker_state_t *st, uint32_t req_id,
                                  decoder_slot_t *slot, int eos) {
     cedar_runtime_t *rt = &st->rt;
-    byte_buf_t frames_buf;
-    bb_init(&frames_buf);
+    byte_buf_t resp;
+    bb_init(&resp);
+
+    /* Pre-reserve the 9-byte response header and append frames directly */
+    bb_put_u8(&resp, RES_OK);
+    bb_put_u32(&resp, req_id);
+    bb_put_u32(&resp, 0u);
+    if (resp.oom) {
+        bb_free(&resp);
+        return send_error(st->out_fd, req_id, RES_ERR_OUT_OF_MEMORY,
+                          STAGE_PROTOCOL, 0, "Out of memory allocating decode response");
+    }
 
     uint32_t frame_count = 0;
+    size_t last_frame_wire_bytes = 0;
+    bool hit_limit = false;
     char err_msg[200] = {0};
 
-    for (uint32_t iter = 0; iter < CEDAR_MAX_DECODE_ITERS; iter++) {
+    uint64_t deadline_ms = monotonic_ms() + CEDAR_EOS_FLUSH_DEADLINE_MS;
+    uint32_t max_iters = eos ? CEDAR_MAX_EOS_DECODE_ITERS : CEDAR_MAX_DECODE_ITERS;
+    uint32_t max_eos_idle = (rt->VideoStreamDataSize || rt->ValidPictureNum) ? 5u : 2u;
+    uint32_t idle_ticks = 0;
+    uint32_t no_fb_retries = 0;
+
+    for (uint32_t iter = 0; iter < max_iters; iter++) {
+        if (g_terminate_requested || monotonic_ms() >= deadline_ms) {
+            break;
+        }
+        if (hit_limit || frame_count >= CEDAR_MAX_FRAMES_PER_RESP) {
+            break;
+        }
+
+        uint32_t before_count = frame_count;
         int rc = rt->DecodeVideoStream(slot->handle, eos, 0, 0, 0);
         if (rc == CEDAR_VDEC_UNSUPPORTED || rc < 0) {
-            bb_free(&frames_buf);
+            bb_free(&resp);
             snprintf(err_msg, sizeof(err_msg), "DecodeVideoStream failed (rc=%d)", rc);
             return send_error(st->out_fd, req_id, RES_ERR_DECODE_FAILED,
                               STAGE_DECODER_DECODE, rc, err_msg);
         }
 
-        if (!drain_decoder_pictures(rt, slot, &frames_buf, &frame_count,
+        if (!drain_decoder_pictures(rt, slot, &resp, &frame_count,
+                                    &last_frame_wire_bytes, &hit_limit,
                                     err_msg, sizeof(err_msg))) {
-            bb_free(&frames_buf);
+            bb_free(&resp);
             return send_error(st->out_fd, req_id, RES_ERR_DECODE_FAILED,
                               STAGE_DECODER_PICTURE, 0, err_msg);
         }
 
-        if (rc == CEDAR_VDEC_NO_BITSTREAM) {
+        bool drained_any = (frame_count > before_count);
+        if (hit_limit || frame_count >= CEDAR_MAX_FRAMES_PER_RESP) {
             break;
         }
-        if (rc == CEDAR_VDEC_OK && eos) {
-            break;
+        if (drained_any) {
+            idle_ticks = 0;
+            no_fb_retries = 0;
         }
+
+        if (rc == CEDAR_VDEC_NO_FRAME_BUFFER) {
+            if (!drained_any) {
+                if (++no_fb_retries > 16u) {
+                    break;
+                }
+                sleep_ms(1);
+            }
+            continue;
+        }
+
+        if (rc == CEDAR_VDEC_NO_BITSTREAM || (rc == CEDAR_VDEC_OK && eos)) {
+            if (!eos) {
+                break;
+            }
+            int stream_left = rt->VideoStreamDataSize ? rt->VideoStreamDataSize(slot->handle, 0) : 0;
+            int valid_pics = rt->ValidPictureNum ? rt->ValidPictureNum(slot->handle, 0) : 0;
+            if (drained_any || stream_left > 0 || valid_pics > 0) {
+                idle_ticks = 0;
+                if (!drained_any) {
+                    sleep_ms(1);
+                }
+                continue;
+            }
+            idle_ticks++;
+            if (idle_ticks >= max_eos_idle) {
+                break;
+            }
+            sleep_ms(1);
+            continue;
+        }
+
         if (rc == CEDAR_VDEC_CONTINUE || rc == CEDAR_VDEC_RESOLUTION_CHANGE ||
-            rc == CEDAR_VDEC_FRAME_DECODED || rc == CEDAR_VDEC_KEYFRAME_DECODED ||
-            rc == CEDAR_VDEC_NO_FRAME_BUFFER) {
+            rc == CEDAR_VDEC_FRAME_DECODED || rc == CEDAR_VDEC_KEYFRAME_DECODED) {
+            idle_ticks = 0;
             continue;
         }
         break;
     }
 
-    if (!drain_decoder_pictures(rt, slot, &frames_buf, &frame_count,
-                                err_msg, sizeof(err_msg))) {
-        bb_free(&frames_buf);
-        return send_error(st->out_fd, req_id, RES_ERR_DECODE_FAILED,
-                          STAGE_DECODER_PICTURE, 0, err_msg);
+    if (!hit_limit && frame_count < CEDAR_MAX_FRAMES_PER_RESP) {
+        if (!drain_decoder_pictures(rt, slot, &resp, &frame_count,
+                                    &last_frame_wire_bytes, &hit_limit,
+                                    err_msg, sizeof(err_msg))) {
+            bb_free(&resp);
+            return send_error(st->out_fd, req_id, RES_ERR_DECODE_FAILED,
+                              STAGE_DECODER_PICTURE, 0, err_msg);
+        }
     }
 
-    byte_buf_t resp;
-    bb_init(&resp);
-    bb_put_u8(&resp, RES_OK);
-    bb_put_u32(&resp, req_id);
-    bb_put_u32(&resp, frame_count);
-    bb_put_bytes(&resp, frames_buf.data, frames_buf.len);
-    bb_free(&frames_buf);
-
+    write_be32(resp.data + 5, frame_count);
     bool ok = send_response_buf(st->out_fd, req_id, &resp);
     bb_free(&resp);
     return ok;
@@ -1318,7 +1637,8 @@ static bool handle_dec_open(worker_state_t *st, uint32_t req_id,
     sinfo.eCodecFormat = cedar_codec;
     sinfo.nWidth = (int)width;
     sinfo.nHeight = (int)height;
-    sinfo.bIsFramePackage = 1;
+    sinfo.bIsFramePackage =
+        (wire_codec == WIRE_DEC_CODEC_H264 || wire_codec == WIRE_DEC_CODEC_HEVC) ? 0 : 1;
 
     VConfig vcfg;
     memset(&vcfg, 0, sizeof(vcfg));
@@ -1338,18 +1658,26 @@ static bool handle_dec_open(worker_state_t *st, uint32_t req_id,
                           STAGE_DECODER_OPEN, rc, "InitializeVideoDecoder failed");
     }
 
+    uint32_t new_id = next_slot_id(st);
+    byte_buf_t resp;
+    bb_init(&resp);
+    bb_put_u8(&resp, RES_OK);
+    bb_put_u32(&resp, req_id);
+    bb_put_u32(&resp, new_id);
+    if (resp.oom) {
+        bb_free(&resp);
+        st->rt.DestroyVideoDecoder(dec);
+        return send_error(st->out_fd, req_id, RES_ERR_OUT_OF_MEMORY,
+                          STAGE_DECODER_OPEN, 0, "Out of memory building dec_open response");
+    }
+
     slot->in_use = true;
-    slot->id = next_slot_id(st);
+    slot->id = new_id;
     slot->handle = dec;
     slot->wire_codec = wire_codec;
     slot->wire_output_fmt = wire_fmt;
     slot->deinterleave_nv12 = deinterleave;
 
-    byte_buf_t resp;
-    bb_init(&resp);
-    bb_put_u8(&resp, RES_OK);
-    bb_put_u32(&resp, req_id);
-    bb_put_u32(&resp, slot->id);
     bool ok = send_response_buf(st->out_fd, req_id, &resp);
     bb_free(&resp);
     return ok;
@@ -1417,7 +1745,11 @@ static bool handle_dec_push(worker_state_t *st, uint32_t req_id,
 
     VideoStreamDataInfo sdata;
     memset(&sdata, 0, sizeof(sdata));
-    sdata.pData = buf;
+    sdata.pData = (first > 0) ? buf : ring_buf;
+    if (!sdata.pData) {
+        return send_error(st->out_fd, req_id, RES_ERR_DECODE_FAILED,
+                          STAGE_DECODER_PUSH, 0, "NULL stream data pointer");
+    }
     sdata.nLength = (int)data_len;
     sdata.nPts = pts;
     sdata.bIsFirstPart = 1;
@@ -1530,6 +1862,19 @@ static bool handle_enc_open(worker_state_t *st, uint32_t req_id,
                           "Encoder width and height must be even and in 16..4096");
     }
 
+    if (fps < 1u || fps > 240u ||
+        bitrate < 10000u || bitrate > 200000000u ||
+        gop < 1u || gop > 10000u ||
+        quality < 1u || quality > 100u ||
+        qp_min < 1u || qp_min > 51u ||
+        qp_max < 1u || qp_max > 51u ||
+        qp_init < 1u || qp_init > 51u ||
+        qp_min > qp_init || qp_init > qp_max ||
+        profile > 0xFFFFu || level > 0xFFFFu) {
+        return send_error(st->out_fd, req_id, RES_ERR_INVALID_REQUEST,
+                          STAGE_ENCODER_OPEN, 0, "Encoder parameters out of range");
+    }
+
     encoder_slot_t *slot = alloc_encoder_slot(st);
     if (!slot) {
         return send_error(st->out_fd, req_id, RES_ERR_SLOT_LIMIT,
@@ -1547,18 +1892,18 @@ static bool handle_enc_open(worker_state_t *st, uint32_t req_id,
         VencH264Param p;
         memset(&p, 0, sizeof(p));
         p.sProfileLevel.nProfile = (int)(profile ? profile : 100u); /* High */
-        p.sProfileLevel.nLevel = (int)(level ? level : 41u);        /* 4.1 */
+        p.sProfileLevel.nLevel = (int)(level ? level : ((width > 1920u || height > 1088u) ? 51u : 41u));
         p.bEntropyCodingCABAC = (p.sProfileLevel.nProfile == 66) ? 0 : 1;
-        p.sQPRange.nMinqp = (int)(qp_min ? qp_min : 10u);
-        p.sQPRange.nMaxqp = (int)(qp_max ? qp_max : 48u);
+        p.sQPRange.nMinqp = (int)qp_min;
+        p.sQPRange.nMaxqp = (int)qp_max;
         p.sQPRange.nMinPqp = p.sQPRange.nMinqp;
         p.sQPRange.nMaxPqp = p.sQPRange.nMaxqp;
-        p.sQPRange.nQpInit = (int)(qp_init ? qp_init : 30u);
+        p.sQPRange.nQpInit = (int)qp_init;
         p.sQPRange.bEnMbQpLimit = 0;
-        p.nFramerate = (int)(fps ? fps : 30u);
+        p.nFramerate = (int)fps;
         p.nSrcFramerate = p.nFramerate;
-        p.nBitrate = (int)(bitrate ? bitrate : 2000000u);
-        p.nMaxKeyInterval = (int)(gop ? gop : 30u);
+        p.nBitrate = (int)bitrate;
+        p.nMaxKeyInterval = (int)gop;
         p.nCodingMode = 0;
 
         rc = st->rt.VideoEncSetParameter(enc, CEDAR_VENC_IDX_H264Param, &p);
@@ -1571,18 +1916,18 @@ static bool handle_enc_open(worker_state_t *st, uint32_t req_id,
     } else if (wire_codec == WIRE_ENC_CODEC_HEVC) {
         VencH265Param p;
         memset(&p, 0, sizeof(p));
-        p.idr_period = (int)(gop ? gop : 30u);
+        p.idr_period = (int)gop;
         p.sProfileLevel.nProfile = (int)(profile ? profile : 1u); /* Main */
-        p.sProfileLevel.nLevel = (int)(level ? level : 123u);     /* 4.1 */
-        p.sQPRange.nMinqp = (int)(qp_min ? qp_min : 10u);
-        p.sQPRange.nMaxqp = (int)(qp_max ? qp_max : 48u);
+        p.sProfileLevel.nLevel = (int)(level ? level : ((width > 1920u || height > 1088u) ? 153u : 123u));
+        p.sQPRange.nMinqp = (int)qp_min;
+        p.sQPRange.nMaxqp = (int)qp_max;
         p.sQPRange.nMinPqp = p.sQPRange.nMinqp;
         p.sQPRange.nMaxPqp = p.sQPRange.nMaxqp;
-        p.sQPRange.nQpInit = (int)(qp_init ? qp_init : 30u);
+        p.sQPRange.nQpInit = (int)qp_init;
         p.sQPRange.bEnMbQpLimit = 0;
-        p.nFramerate = (int)(fps ? fps : 30u);
+        p.nFramerate = (int)fps;
         p.nSrcFramerate = p.nFramerate;
-        p.nBitrate = (int)(bitrate ? bitrate : 2000000u);
+        p.nBitrate = (int)bitrate;
         p.nIntraPeriod = p.idr_period;
         p.nGopSize = 1;
         p.nQPInit = p.sQPRange.nQpInit;
@@ -1595,7 +1940,7 @@ static bool handle_enc_open(worker_state_t *st, uint32_t req_id,
                               "VideoEncSetParameter(H265Param) failed");
         }
     } else {
-        int q = (int)(quality >= 1u && quality <= 100u ? quality : 80u);
+        int q = (int)quality;
         int enc_mode = 0; /* JPEG */
         rc = st->rt.VideoEncSetParameter(enc, CEDAR_VENC_IDX_JpegQuality, &q);
         if (rc != 0) {
@@ -1647,14 +1992,40 @@ static bool handle_enc_open(worker_state_t *st, uint32_t req_id,
 
     VencHeaderData hdr;
     memset(&hdr, 0, sizeof(hdr));
+    uint32_t hdr_len = 0u;
     if (wire_codec == WIRE_ENC_CODEC_H264) {
-        (void)st->rt.VideoEncGetParameter(enc, CEDAR_VENC_IDX_H264SPSPPS, &hdr);
+        if (st->rt.VideoEncGetParameter(enc, CEDAR_VENC_IDX_H264SPSPPS, &hdr) == 0 &&
+            hdr.pBuffer && hdr.nLength <= 1024u * 1024u) {
+            hdr_len = hdr.nLength;
+        }
     } else if (wire_codec == WIRE_ENC_CODEC_HEVC) {
-        (void)st->rt.VideoEncGetParameter(enc, CEDAR_VENC_IDX_H265Header, &hdr);
+        if (st->rt.VideoEncGetParameter(enc, CEDAR_VENC_IDX_H265Header, &hdr) == 0 &&
+            hdr.pBuffer && hdr.nLength <= 1024u * 1024u) {
+            hdr_len = hdr.nLength;
+        }
+    }
+
+    uint32_t new_id = next_slot_id(st);
+    byte_buf_t resp;
+    bb_init(&resp);
+    bb_put_u8(&resp, RES_OK);
+    bb_put_u32(&resp, req_id);
+    bb_put_u32(&resp, new_id);
+    bb_put_u32(&resp, hdr_len);
+    if (hdr_len > 0) {
+        bb_put_bytes(&resp, hdr.pBuffer, hdr_len);
+    }
+    if (resp.oom) {
+        bb_free(&resp);
+        (void)st->rt.ReleaseAllocInputBuffer(enc);
+        (void)st->rt.VideoEncUnInit(enc);
+        st->rt.VideoEncDestroy(enc);
+        return send_error(st->out_fd, req_id, RES_ERR_OUT_OF_MEMORY,
+                          STAGE_ENCODER_OPEN, 0, "Out of memory building enc_open response");
     }
 
     slot->in_use = true;
-    slot->id = next_slot_id(st);
+    slot->id = new_id;
     slot->handle = enc;
     slot->wire_codec = wire_codec;
     slot->input_fmt = input_fmt;
@@ -1663,18 +2034,6 @@ static bool handle_enc_open(worker_state_t *st, uint32_t req_id,
     slot->stride = stride;
     slot->height16 = height16;
     slot->frame_bytes = (width * height * 3u) / 2u;
-
-    uint32_t hdr_len = (hdr.pBuffer && hdr.nLength <= 1024u * 1024u) ? hdr.nLength : 0u;
-
-    byte_buf_t resp;
-    bb_init(&resp);
-    bb_put_u8(&resp, RES_OK);
-    bb_put_u32(&resp, req_id);
-    bb_put_u32(&resp, slot->id);
-    bb_put_u32(&resp, hdr_len);
-    if (hdr_len > 0) {
-        bb_put_bytes(&resp, hdr.pBuffer, hdr_len);
-    }
 
     bool ok = send_response_buf(st->out_fd, req_id, &resp);
     bb_free(&resp);
@@ -1693,7 +2052,7 @@ static void copy_frame_to_venc_buf(const encoder_slot_t *slot,
 
     if (stride != w || h16 != h) {
         memset(in_buf->pAddrVirY, 0, size_y);
-        memset(in_buf->pAddrVirC, 0, size_c);
+        memset(in_buf->pAddrVirC, 0x80, size_c);
     }
 
     for (uint32_t y = 0; y < h; y++) {
@@ -1746,9 +2105,14 @@ static bool encode_from_pixels(worker_state_t *st, uint32_t req_id,
     memset(&in_buf, 0, sizeof(in_buf));
 
     int rc = rt->GetOneAllocInputBuffer(slot->handle, &in_buf);
-    if (rc != 0 || !in_buf.pAddrVirY || !in_buf.pAddrVirC) {
+    if (rc != 0) {
         return send_error(st->out_fd, req_id, RES_ERR_ENCODE_FAILED,
                           STAGE_ENCODER_ENCODE, rc, "GetOneAllocInputBuffer failed");
+    }
+    if (!in_buf.pAddrVirY || !in_buf.pAddrVirC) {
+        (void)rt->ReturnOneAllocInputBuffer(slot->handle, &in_buf);
+        return send_error(st->out_fd, req_id, RES_ERR_ENCODE_FAILED,
+                          STAGE_ENCODER_ENCODE, 0, "GetOneAllocInputBuffer returned NULL planes");
     }
 
     copy_frame_to_venc_buf(slot, src_pixels, &in_buf);
@@ -1758,18 +2122,14 @@ static bool encode_from_pixels(worker_state_t *st, uint32_t req_id,
 
     rc = rt->FlushCacheAllocInputBuffer(slot->handle, &in_buf);
     if (rc != 0) {
-        if (rt->ReturnOneAllocInputBuffer) {
-            (void)rt->ReturnOneAllocInputBuffer(slot->handle, &in_buf);
-        }
+        (void)rt->ReturnOneAllocInputBuffer(slot->handle, &in_buf);
         return send_error(st->out_fd, req_id, RES_ERR_ENCODE_FAILED,
                           STAGE_ENCODER_ENCODE, rc, "FlushCacheAllocInputBuffer failed");
     }
 
     rc = rt->AddOneInputBuffer(slot->handle, &in_buf);
     if (rc != 0) {
-        if (rt->ReturnOneAllocInputBuffer) {
-            (void)rt->ReturnOneAllocInputBuffer(slot->handle, &in_buf);
-        }
+        (void)rt->ReturnOneAllocInputBuffer(slot->handle, &in_buf);
         return send_error(st->out_fd, req_id, RES_ERR_ENCODE_FAILED,
                           STAGE_ENCODER_ENCODE, rc, "AddOneInputBuffer failed");
     }
@@ -1779,9 +2139,9 @@ static bool encode_from_pixels(worker_state_t *st, uint32_t req_id,
     VencInputBuffer used_buf;
     memset(&used_buf, 0, sizeof(used_buf));
     if (rt->AlreadyUsedInputBuffer(slot->handle, &used_buf) == 0) {
-        if (rt->ReturnOneAllocInputBuffer) {
-            (void)rt->ReturnOneAllocInputBuffer(slot->handle, &used_buf);
-        }
+        (void)rt->ReturnOneAllocInputBuffer(slot->handle, &used_buf);
+    } else if (enc_rc != 0) {
+        (void)rt->ReturnOneAllocInputBuffer(slot->handle, &in_buf);
     }
 
     if (enc_rc != 0) {
@@ -1886,8 +2246,9 @@ static bool handle_enc_encode_dmabuf(worker_state_t *st, uint32_t req_id,
                           STAGE_DMABUF, 0, "DMA-BUF fd socket is not connected");
     }
 
-    if (!recv_single_fd(st->fd_sock, req_id, &rx_fd, err_msg, sizeof(err_msg))) {
-        return send_error(st->out_fd, req_id, RES_ERR_DMABUF_FAILED,
+    if (!recv_single_fd(st->fd_sock, st->fd_sock_is_stream, req_id, &rx_fd,
+                        err_msg, sizeof(err_msg))) {
+        return send_error(st->out_fd, req_id, RES_ERR_DMABUF_DESYNC,
                           STAGE_DMABUF, 0, err_msg);
     }
 
@@ -1918,40 +2279,83 @@ static bool handle_enc_encode_dmabuf(worker_state_t *st, uint32_t req_id,
                           STAGE_DMABUF, 0, err_msg);
     }
 
-    off_t orig = lseek(rx_fd, 0, SEEK_CUR);
-    off_t real_sz = lseek(rx_fd, 0, SEEK_END);
-    if (real_sz < 0) {
+#ifdef __linux__
+    const char *allow_env = getenv("SUNXI_CEDAR_ALLOW_REGULAR_FD");
+    bool allow_regular = (allow_env != NULL && strcmp(allow_env, "1") == 0);
+    struct statfs sfs;
+    bool is_dmabuf = (fstatfs(rx_fd, &sfs) == 0 &&
+                      (uint64_t)sfs.f_type == (uint64_t)DMA_BUF_FS_MAGIC);
+    if (!is_dmabuf && !allow_regular) {
+        close(rx_fd);
+        return send_error(st->out_fd, req_id, RES_ERR_DMABUF_FAILED,
+                          STAGE_DMABUF, 0, "Received file descriptor is not a Linux DMA-BUF");
+    }
+#endif
+
+    uint64_t real_sz = 0;
+    struct stat f_st;
+    if (fstat(rx_fd, &f_st) != 0) {
         int e = errno;
         close(rx_fd);
-        snprintf(err_msg, sizeof(err_msg), "Failed to determine DMA-BUF size: %s", strerror(e));
+        snprintf(err_msg, sizeof(err_msg), "fstat failed on received fd: %s", strerror(e));
         return send_error(st->out_fd, req_id, RES_ERR_DMABUF_FAILED,
                           STAGE_DMABUF, e, err_msg);
     }
-    if (orig >= 0) {
-        (void)lseek(rx_fd, orig, SEEK_SET);
+    if (f_st.st_size > 0) {
+        real_sz = (uint64_t)f_st.st_size;
     } else {
-        (void)lseek(rx_fd, 0, SEEK_SET);
+#ifdef __linux__
+        if (!is_dmabuf) {
+            close(rx_fd);
+            return send_error(st->out_fd, req_id, RES_ERR_INVALID_SIZE,
+                              STAGE_DMABUF, 0, "Received fd reports zero byte size");
+        }
+#endif
+        off_t orig = lseek(rx_fd, 0, SEEK_CUR);
+        off_t end = lseek(rx_fd, 0, SEEK_END);
+        if (end <= 0) {
+            int e = end < 0 ? errno : 0;
+            close(rx_fd);
+            snprintf(err_msg, sizeof(err_msg), "Failed to determine DMA-BUF size: %s",
+                     e ? strerror(e) : "zero size");
+            return send_error(st->out_fd, req_id,
+                              e ? RES_ERR_DMABUF_FAILED : RES_ERR_INVALID_SIZE,
+                              STAGE_DMABUF, e, err_msg);
+        }
+        if (orig >= 0) {
+            (void)lseek(rx_fd, orig, SEEK_SET);
+        } else {
+            (void)lseek(rx_fd, 0, SEEK_SET);
+        }
+        real_sz = (uint64_t)end;
     }
 
-    if ((uint64_t)real_sz < (uint64_t)slot->frame_bytes ||
-        (uint64_t)declared_size > (uint64_t)real_sz) {
+    if (real_sz < (uint64_t)slot->frame_bytes ||
+        (uint64_t)declared_size > real_sz) {
         close(rx_fd);
         snprintf(err_msg, sizeof(err_msg),
-                 "DMA-BUF fd size %lld is insufficient for %u bytes",
-                 (long long)real_sz, declared_size);
+                 "DMA-BUF fd size %llu is insufficient for %u bytes",
+                 (unsigned long long)real_sz, declared_size);
         return send_error(st->out_fd, req_id, RES_ERR_INVALID_SIZE,
                           STAGE_DMABUF, 0, err_msg);
     }
 
 #ifdef __linux__
-    try_dmabuf_sync(rx_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+    int sync_err = 0;
+    if (!try_dmabuf_sync(rx_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ, is_dmabuf, &sync_err)) {
+        close(rx_fd);
+        snprintf(err_msg, sizeof(err_msg), "DMA_BUF_IOCTL_SYNC start failed: %s",
+                 strerror(sync_err));
+        return send_error(st->out_fd, req_id, RES_ERR_DMABUF_FAILED,
+                          STAGE_DMABUF, sync_err, err_msg);
+    }
 #endif
 
     void *mapped = mmap(NULL, (size_t)slot->frame_bytes, PROT_READ, MAP_SHARED, rx_fd, 0);
     if (mapped == MAP_FAILED) {
         int e = errno;
 #ifdef __linux__
-        try_dmabuf_sync(rx_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+        (void)try_dmabuf_sync(rx_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ, is_dmabuf, NULL);
 #endif
         close(rx_fd);
         snprintf(err_msg, sizeof(err_msg), "mmap failed on received fd: %s", strerror(e));
@@ -1963,7 +2367,7 @@ static bool handle_enc_encode_dmabuf(worker_state_t *st, uint32_t req_id,
 
     munmap(mapped, (size_t)slot->frame_bytes);
 #ifdef __linux__
-    try_dmabuf_sync(rx_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+    (void)try_dmabuf_sync(rx_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ, is_dmabuf, NULL);
 #endif
     close(rx_fd);
     return ok;
@@ -1996,22 +2400,30 @@ static bool handle_enc_close(worker_state_t *st, uint32_t req_id,
 /* Ping & Info RPC handlers                                                  */
 /* ========================================================================= */
 
-static bool handle_ping(worker_state_t *st, uint32_t req_id) {
+static bool handle_ping(worker_state_t *st, uint32_t req_id, size_t payload_len) {
+    if (payload_len != 0) {
+        return send_error(st->out_fd, req_id, RES_ERR_INVALID_REQUEST,
+                          STAGE_PROTOCOL, 0, "Unexpected payload in ping request");
+    }
     byte_buf_t resp;
     bb_init(&resp);
     bb_put_u8(&resp, RES_OK);
     bb_put_u32(&resp, req_id);
     bb_put_u8(&resp, st->rt.loaded && st->rt.mem_opened ? 1u : 0u);
     bb_put_u32(&resp, CEDAR_PROTOCOL_VERSION);
-    bb_put_u8(&resp, st->rt.decoder_ready ? 1u : 0u);
-    bb_put_u8(&resp, st->rt.encoder_ready ? 1u : 0u);
+    bb_put_u8(&resp, st->rt.decoder_ready && st->rt.mem_opened ? 1u : 0u);
+    bb_put_u8(&resp, st->rt.encoder_ready && st->rt.mem_opened ? 1u : 0u);
     bb_put_u8(&resp, st->fd_sock >= 0 ? 1u : 0u);
     bool ok = send_response_buf(st->out_fd, req_id, &resp);
     bb_free(&resp);
     return ok;
 }
 
-static bool handle_info(worker_state_t *st, uint32_t req_id) {
+static bool handle_info(worker_state_t *st, uint32_t req_id, size_t payload_len) {
+    if (payload_len != 0) {
+        return send_error(st->out_fd, req_id, RES_ERR_INVALID_REQUEST,
+                          STAGE_PROTOCOL, 0, "Unexpected payload in info request");
+    }
     (void)ensure_cedar_loaded(st);
 
     byte_buf_t resp;
@@ -2044,9 +2456,15 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if ((strcmp(argv[i], "--lib-dir") == 0 || strcmp(argv[i], "--library-path") == 0) &&
             i + 1 < argc) {
-            snprintf(st.configured_lib_dir, sizeof(st.configured_lib_dir), "%s", argv[++i]);
+            int w = snprintf(st.configured_lib_dir, sizeof(st.configured_lib_dir), "%s", argv[++i]);
+            if (w < 0 || (size_t)w >= sizeof(st.configured_lib_dir)) {
+                return 2;
+            }
         } else if (strcmp(argv[i], "--fd-socket") == 0 && i + 1 < argc) {
-            snprintf(st.fd_socket_path, sizeof(st.fd_socket_path), "%s", argv[++i]);
+            int w = snprintf(st.fd_socket_path, sizeof(st.fd_socket_path), "%s", argv[++i]);
+            if (w < 0 || (size_t)w >= sizeof(st.fd_socket_path)) {
+                return 2;
+            }
         } else if (strcmp(argv[i], "--fd-socket-type") == 0 && i + 1 < argc) {
             const char *t = argv[++i];
             st.fd_sock_is_stream = (strcmp(t, "stream") == 0);
@@ -2054,6 +2472,10 @@ int main(int argc, char **argv) {
             verbose = true;
         }
     }
+
+#ifndef __linux__
+    st.fd_sock_is_stream = true;
+#endif
 
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
@@ -2065,6 +2487,9 @@ int main(int argc, char **argv) {
 
 #ifdef __linux__
     (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (getppid() == 1) {
+        _exit(0);
+    }
 #endif
 
     /*
@@ -2138,10 +2563,10 @@ int main(int argc, char **argv) {
         bool cont = true;
         switch (op) {
             case OP_PING:
-                cont = handle_ping(&st, req_id);
+                cont = handle_ping(&st, req_id, payload_len);
                 break;
             case OP_INFO:
-                cont = handle_info(&st, req_id);
+                cont = handle_info(&st, req_id, payload_len);
                 break;
             case OP_DEC_OPEN:
                 cont = handle_dec_open(&st, req_id, payload, payload_len);

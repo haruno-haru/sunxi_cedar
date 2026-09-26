@@ -1,7 +1,11 @@
-UNAME_S := $(shell uname -s)
 CC ?= cc
 TARGET_MACHINE := $(shell $(CC) -dumpmachine 2>/dev/null)
-BUILD_LINUX := $(or $(if $(findstring linux,$(TARGET_MACHINE)),Linux,),$(filter Linux,$(UNAME_S)),$(if $(CROSSCOMPILE),Linux,),$(if $(findstring linux,$(CC)),Linux,))
+ifneq ($(strip $(TARGET_MACHINE)),)
+BUILD_LINUX := $(if $(findstring linux,$(TARGET_MACHINE)),Linux,)
+else
+UNAME_S := $(shell uname -s)
+BUILD_LINUX := $(or $(if $(CROSSCOMPILE),Linux,),$(if $(findstring linux,$(CC)),Linux,),$(filter Linux,$(UNAME_S)))
+endif
 
 PRIV_DIR := $(if $(MIX_APP_PATH),$(MIX_APP_PATH)/priv,priv)
 NIF_TARGET := $(PRIV_DIR)/sunxi_cedar_nif.so

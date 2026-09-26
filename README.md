@@ -27,12 +27,12 @@ on proprietary Allwinner shared libraries and zero Nerves runtime coupling.
 - **Process-Isolated Cedar Video Engine (`SunxiCedar.Worker`, `SunxiCedar.Decoder`,
   `SunxiCedar.Encoder`, `SunxiCedar.BitStream`)**:
   Dedicated C Port worker (`priv/sunxi_cedar_worker`) that dynamically loads
-  `libcdc_base.so`, `libVE.so`, `libMemAdapter.so`, `libvdecoder.so`, and
-  `libvencoder.so` at runtime via `dlopen(3)`. Vendor driver faults cannot crash
-  the BEAM VM, stale handles fail safely with `:stale_handle` after supervisor
-  restarts, HEVC/VP8/VP9 planar YUV420P output automatically deinterleaves
-  `NV12` using `nLineStride`, and `Encoder.encode/3` supports zero-copy DMA-BUF
-  input over `AF_UNIX` `SOCK_SEQPACKET` `SCM_RIGHTS`.
+  the CedarX shared libraries at runtime via `dlopen(3)`. Vendor driver faults
+  cannot crash the BEAM VM, stale handles fail safely with `:stale_handle` after
+  supervisor restarts, HEVC/VP8/VP9 planar YUV420P output automatically
+  deinterleaves `NV12` using `nLineStride`, and `Encoder.encode/3` supports
+  DMA-BUF file descriptor input over peer-authenticated `AF_UNIX` `SCM_RIGHTS`
+  (avoiding BEAM heap copies and Erlang Port serialization of raw YUV frames).
 
 ## Installation
 
@@ -47,8 +47,9 @@ end
 ```
 
 On non-Linux hosts (such as macOS), `sunxi_cedar_nif.so` compiles as a stub NIF
-returning `{:error, :unsupported_platform}` while `sunxi_cedar_worker` builds
-natively so the full test suite and pure-Elixir bitstream parsers run everywhere.
+returning `{:error, %SunxiCedar.Error{reason: :unsupported_platform}}` while
+`sunxi_cedar_worker` builds natively so the full test suite and pure-Elixir
+bitstream parsers run everywhere.
 
 ## Quick Start
 
@@ -110,8 +111,9 @@ sps_pps = SunxiCedar.Encoder.header(enc)
 When `:lib_dir` (or `SUNXI_CEDAR_LIB_DIR`) is configured:
 
 1. If it points to a directory, `sunxi_cedar_worker` loads `libcdc_base.so`,
-   `libVE.so`, `libMemAdapter.so`, `libvdecoder.so`, and `libvencoder.so` from
-   that directory.
+   `libVE.so`, `libMemAdapter.so`, `libfbm.so`, `libsbm.so`, `libvideoengine.so`,
+   `libvdecoder.so`, `libvenc_base.so`, `libvenc_codec.so`, and `libvencoder.so`
+   in dependency order from that directory.
 2. If it points to a shared library file, `sunxi_cedar_worker` opens that exact
    file directly via `dlopen(3)`.
 

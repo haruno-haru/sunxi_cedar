@@ -6,7 +6,7 @@ defmodule SunxiCedar.BitStream do
 
   import Bitwise
 
-  @max_ivf_frames 1_000_000
+  @max_units 100_000
   @max_ivf_frame_bytes 32 * 1024 * 1024
   @max_ivf_dim 8192
 
@@ -43,7 +43,7 @@ defmodule SunxiCedar.BitStream do
     normalized = if codec == :h265, do: :hevc, else: codec
     nalus = split_annex_b(data)
 
-    {completed, cur_acc, _has_vcl} =
+    {completed, cur_acc, has_vcl} =
       Enum.reduce(nalus, {[], [], false}, fn nalu, {done, acc, has_vcl} ->
         kind = classify_nalu(nalu, normalized)
 
@@ -66,9 +66,15 @@ defmodule SunxiCedar.BitStream do
       end)
 
     final =
-      case cur_acc do
-        [] -> completed
-        _ -> [IO.iodata_to_binary(Enum.reverse(cur_acc)) | completed]
+      case {cur_acc, has_vcl, completed} do
+        {[], _, _} ->
+          completed
+
+        {trailing, false, [prev | rest]} ->
+          [prev <> IO.iodata_to_binary(Enum.reverse(trailing)) | rest]
+
+        {acc, _, _} ->
+          [IO.iodata_to_binary(Enum.reverse(acc)) | completed]
       end
 
     Enum.reverse(final)
@@ -83,7 +89,7 @@ defmodule SunxiCedar.BitStream do
   """
   @spec split_jpeg(binary()) :: {:ok, [binary()]} | {:error, :invalid_bitstream}
   def split_jpeg(data) when is_binary(data) do
-    case do_split_jpeg(data, 0, []) do
+    case do_split_jpeg(data, 0, 0, []) do
       {:ok, []} -> {:error, :invalid_bitstream}
       {:ok, frames} -> {:ok, Enum.reverse(frames)}
       {:error, _} = err -> err
@@ -105,7 +111,9 @@ defmodule SunxiCedar.BitStream do
       when hdr_size >= 32 and hdr_size <= byte_size(bin) do
     with {:ok, codec} <- ivf_codec(fourcc),
          true <-
-           (width >= 2 and width <= @max_ivf_dim and height >= 2 and height <= @max_ivf_dim) ||
+           (width >= 2 and width <= @max_ivf_dim and rem(width, 2) == 0 and
+              height >= 2 and height <= @max_ivf_dim and rem(height, 2) == 0 and
+              tb_num > 0) ||
              {:error, :invalid_bitstream},
          payload <- binary_part(bin, hdr_size, byte_size(bin) - hdr_size),
          {:ok, frames} <- parse_ivf_frames(payload, 0, []) do
@@ -127,14 +135,18 @@ defmodule SunxiCedar.BitStream do
 
   defp find_start_codes(data) do
     len = byte_size(data)
-    find_start_codes(data, 0, len, [])
+    find_start_codes(data, 0, len, 0, [])
   end
 
-  defp find_start_codes(_data, pos, len, acc) when pos + 3 > len do
+  defp find_start_codes(_data, _pos, _len, count, acc) when count >= @max_units do
     Enum.reverse(acc)
   end
 
-  defp find_start_codes(data, pos, len, acc) do
+  defp find_start_codes(_data, pos, len, _count, acc) when pos + 3 > len do
+    Enum.reverse(acc)
+  end
+
+  defp find_start_codes(data, pos, len, count, acc) do
     case :binary.match(data, <<0, 0, 1>>, scope: {pos, len - pos}) do
       :nomatch ->
         Enum.reverse(acc)
@@ -147,7 +159,7 @@ defmodule SunxiCedar.BitStream do
             {match_pos, 3}
           end
 
-        find_start_codes(data, start_pos + sc_len, len, [start_pos | acc])
+        find_start_codes(data, start_pos + sc_len, len, count + 1, [start_pos | acc])
     end
   end
 
@@ -211,7 +223,7 @@ defmodule SunxiCedar.BitStream do
           nal_type == 35 ->
             :aud
 
-          nal_type in [32, 33, 34, 39, 40] ->
+          nal_type in [32, 33, 34, 39] ->
             :header
 
           nal_type <= 31 ->
@@ -234,7 +246,11 @@ defmodule SunxiCedar.BitStream do
 
   # JPEG framing helpers
 
-  defp do_split_jpeg(data, pos, acc) do
+  defp do_split_jpeg(_data, _pos, count, _acc) when count >= @max_units do
+    {:error, :invalid_bitstream}
+  end
+
+  defp do_split_jpeg(data, pos, count, acc) do
     len = byte_size(data)
 
     if pos >= len do
@@ -248,7 +264,7 @@ defmodule SunxiCedar.BitStream do
           case scan_jpeg_end(data, soi_pos + 2, len) do
             {:ok, eoi_end} ->
               frame = binary_part(data, soi_pos, eoi_end - soi_pos)
-              do_split_jpeg(data, eoi_end, [frame | acc])
+              do_split_jpeg(data, eoi_end, count + 1, [frame | acc])
 
             {:error, _} = err ->
               err
@@ -346,7 +362,7 @@ defmodule SunxiCedar.BitStream do
 
   defp parse_ivf_frames(<<>>, _count, acc), do: {:ok, Enum.reverse(acc)}
 
-  defp parse_ivf_frames(_bin, count, _acc) when count >= @max_ivf_frames do
+  defp parse_ivf_frames(_bin, count, _acc) when count >= @max_units do
     {:error, :invalid_bitstream}
   end
 
@@ -355,7 +371,8 @@ defmodule SunxiCedar.BitStream do
          count,
          acc
        )
-       when frame_size <= @max_ivf_frame_bytes and byte_size(rest) >= frame_size do
+       when frame_size > 0 and frame_size <= @max_ivf_frame_bytes and
+              byte_size(rest) >= frame_size do
     <<frame_data::binary-size(^frame_size), tail::binary>> = rest
     parse_ivf_frames(tail, count + 1, [%{pts: pts, data: frame_data} | acc])
   end

@@ -229,7 +229,8 @@ typedef struct VencQPRange {
 } VencQPRange;
 
 typedef struct VencGopParam {
-    int     bUseGopCtrlEn;
+    uint8_t bUseGopCtrlEn;
+    uint8_t _pad_gop[3];
     int     eGopMode;
     int     nVirtualIFrameInterval;
     int     nSpInterval;
@@ -237,17 +238,17 @@ typedef struct VencGopParam {
 } VencGopParam;
 
 typedef struct VencFixQP {
-    int bEnable;
-    int nIQp;
-    int nPQp;
-    int nBQp;
+    int32_t bEnable;
+    int32_t nIQp;
+    int32_t nPQp;
 } VencFixQP;
 
 typedef struct VencRcParam {
-    int       eRcMode;
-    uint8_t   rsv_4_119[116];
-    VencFixQP sFixQp;
-    uint8_t   rsv_136_319[184];
+    _Alignas(8) int eRcMode;
+    uint8_t         rsv_4_119[116];
+    VencFixQP       sFixQp;
+    int32_t         _pad_fixqp;
+    uint8_t         rsv_136_319[184];
 } VencRcParam;
 
 typedef struct VencH264Param {
@@ -370,10 +371,16 @@ _Static_assert(sizeof(VencHeaderData) == 16, "VencHeaderData size mismatch");
 _Static_assert(offsetof(VencHeaderData, pBuffer) == 0, "VencHeaderData.pBuffer");
 _Static_assert(offsetof(VencHeaderData, nLength) == 8, "VencHeaderData.nLength");
 
+_Static_assert(sizeof(VencFixQP) == 12, "VencFixQP size mismatch");
 _Static_assert(sizeof(VencGopParam) == 32, "VencGopParam size mismatch");
+_Static_assert(offsetof(VencGopParam, bUseGopCtrlEn) == 0, "VencGopParam.bUseGopCtrlEn");
+_Static_assert(offsetof(VencGopParam, eGopMode) == 4, "VencGopParam.eGopMode");
 _Static_assert(sizeof(VencRcParam) == 320, "VencRcParam size mismatch");
+_Static_assert(_Alignof(VencRcParam) == 8, "VencRcParam alignment mismatch");
 _Static_assert(offsetof(VencRcParam, eRcMode) == 0, "VencRcParam.eRcMode");
 _Static_assert(offsetof(VencRcParam, sFixQp) == 120, "VencRcParam.sFixQp");
+_Static_assert(_Alignof(VencH264Param) == 8 && _Alignof(VencH265Param) == 8,
+               "VencH264Param and VencH265Param alignment mismatch");
 
 _Static_assert(sizeof(VencH264Param) == 408, "VencH264Param size mismatch");
 _Static_assert(offsetof(VencH264Param, sProfileLevel) == 0, "VencH264Param.sProfileLevel");
@@ -416,6 +423,8 @@ typedef int (*fn_SubmitVideoStreamData_t)(void *dec, VideoStreamDataInfo *data_i
 typedef int (*fn_DecodeVideoStream_t)(void *dec, int eos, int key_only, int drop_b, int64_t cur_us);
 typedef VideoPicture *(*fn_RequestPicture_t)(void *dec, int stream_idx);
 typedef int (*fn_ReturnPicture_t)(void *dec, VideoPicture *pic);
+typedef int (*fn_VideoStreamDataSize_t)(void *dec, int stream_idx);
+typedef int (*fn_ValidPictureNum_t)(void *dec, int stream_idx);
 typedef void (*fn_DestroyVideoDecoder_t)(void *dec);
 
 typedef void *(*fn_VideoEncCreate_t)(int codec_type);

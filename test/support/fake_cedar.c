@@ -66,6 +66,9 @@ typedef struct {
     uint8_t  first_byte;
     bool     bad_pkt;
     bool     delay_to_flush;
+    bool     force_planar;
+    bool     bad_pixfmt;
+    bool     odd_stride;
 } fake_dec_pkt_t;
 
 typedef struct {
@@ -86,6 +89,8 @@ typedef struct {
 
     VideoPicture   pics[FAKE_MAX_Q];
     uint8_t       *pic_bufs[FAKE_MAX_Q];
+    uint8_t       *pic_u_bufs[FAKE_MAX_Q];
+    uint8_t       *pic_v_bufs[FAKE_MAX_Q];
     bool           pic_ready[FAKE_MAX_Q];
     bool           pic_borrowed[FAKE_MAX_Q];
     uint32_t       decoded_seq;
@@ -111,6 +116,13 @@ int InitializeVideoDecoder(void *pDecoder, VideoStreamInfo *pVideoInfo, VConfig 
          pVideoInfo->eCodecFormat == CEDAR_VDEC_CODEC_VP9) &&
         pVconfig->eOutputPixelFormat == CEDAR_PIX_YUV_PLANER_420) {
         return -2;
+    }
+    /* Verify bIsFramePackage: 0 for Annex-B H.264/H.265, 1 for MJPEG/VP8/VP9 */
+    int expected_frame_pkg =
+        (pVideoInfo->eCodecFormat == CEDAR_VDEC_CODEC_H264 ||
+         pVideoInfo->eCodecFormat == CEDAR_VDEC_CODEC_H265) ? 0 : 1;
+    if (pVideoInfo->bIsFramePackage != expected_frame_pkg) {
+        return -3;
     }
 
     d->codec = pVideoInfo->eCodecFormat;
@@ -171,6 +183,9 @@ int SubmitVideoStreamData(void *pDecoder, VideoStreamDataInfo *pDataInfo, int nS
     pkt.first_byte = check_len > 0 ? tmp[0] : 0;
     pkt.bad_pkt = (len == 7 && memcmp(tmp, "BAD_PKT", 7) == 0);
     pkt.delay_to_flush = (len >= 5 && memcmp(tmp, "DELAY", 5) == 0);
+    pkt.force_planar = (len >= 12 && memcmp(tmp, "FORCE_PLANAR", 12) == 0);
+    pkt.bad_pixfmt = (len >= 10 && memcmp(tmp, "BAD_PIXFMT", 10) == 0);
+    pkt.odd_stride = (len >= 10 && memcmp(tmp, "ODD_STRIDE", 10) == 0);
 
     d->pending[d->pending_count++] = pkt;
     return 0;
@@ -190,11 +205,20 @@ static bool produce_picture(fake_decoder_t *d, const fake_dec_pkt_t *pkt) {
 
     int w = d->width;
     int h = d->height;
-    int stride = d->stride;
+    int stride = pkt->odd_stride ? (d->stride + 1) : d->stride;
+    int eff_pix_fmt = pkt->bad_pixfmt
+                          ? 99
+                          : (pkt->force_planar ? CEDAR_PIX_YUV_PLANER_420 : d->out_pix_fmt);
     size_t y_bytes = (size_t)stride * (size_t)h;
     size_t c_bytes = (size_t)stride * (size_t)(h / 2);
 
     free(d->pic_bufs[slot]);
+    free(d->pic_u_bufs[slot]);
+    free(d->pic_v_bufs[slot]);
+    d->pic_bufs[slot] = NULL;
+    d->pic_u_bufs[slot] = NULL;
+    d->pic_v_bufs[slot] = NULL;
+
     uint8_t *buf = (uint8_t *)malloc(y_bytes + c_bytes);
     if (!buf) {
         return false;
@@ -216,7 +240,7 @@ static bool produce_picture(fake_decoder_t *d, const fake_dec_pkt_t *pkt) {
     int ch = h / 2;
     VideoPicture *pic = &d->pics[slot];
     memset(pic, 0, sizeof(*pic));
-    pic->ePixelFormat = d->out_pix_fmt;
+    pic->ePixelFormat = eff_pix_fmt;
     pic->nWidth = w;
     pic->nHeight = h;
     pic->nLineStride = stride;
@@ -225,7 +249,7 @@ static bool produce_picture(fake_decoder_t *d, const fake_dec_pkt_t *pkt) {
     pic->nBufFd = -1;
     pic->bFrameErrorFlag = 0;
 
-    if (d->out_pix_fmt == CEDAR_PIX_NV12) {
+    if (eff_pix_fmt == CEDAR_PIX_NV12) {
         uint8_t *uv = buf + y_bytes;
         for (int y = 0; y < ch; y++) {
             for (int x = 0; x < cw; x++) {
@@ -237,11 +261,20 @@ static bool produce_picture(fake_decoder_t *d, const fake_dec_pkt_t *pkt) {
         }
         pic->pData1 = (char *)uv;
         pic->pData2 = NULL;
-    } else {
+    } else if (eff_pix_fmt == CEDAR_PIX_YUV_PLANER_420) {
         size_t c_stride = (size_t)(stride / 2);
         size_t u_plane_bytes = c_stride * (size_t)ch;
-        uint8_t *u = buf + y_bytes;
-        uint8_t *v = u + u_plane_bytes;
+        /* Allocate exact planar-sized U/V buffers so any 2x NV12 OOB read traps under ASan */
+        uint8_t *u = (uint8_t *)malloc(u_plane_bytes);
+        uint8_t *v = (uint8_t *)malloc(u_plane_bytes);
+        if (!u || !v) {
+            free(buf);
+            free(u);
+            free(v);
+            return false;
+        }
+        memset(u, 0xEE, u_plane_bytes);
+        memset(v, 0xEE, u_plane_bytes);
         for (int y = 0; y < ch; y++) {
             for (int x = 0; x < cw; x++) {
                 u[(size_t)y * c_stride + (size_t)x] =
@@ -250,8 +283,13 @@ static bool produce_picture(fake_decoder_t *d, const fake_dec_pkt_t *pkt) {
                     (uint8_t)((0xA0 + x * 2 + y + (int)seq) & 0xFF);
             }
         }
+        d->pic_u_bufs[slot] = u;
+        d->pic_v_bufs[slot] = v;
         pic->pData1 = (char *)u;
         pic->pData2 = (char *)v;
+    } else {
+        pic->pData1 = (char *)(buf + y_bytes);
+        pic->pData2 = NULL;
     }
 
     d->pic_bufs[slot] = buf;
@@ -333,6 +371,30 @@ int ReturnPicture(void *pDecoder, VideoPicture *pPicture) {
     return -1;
 }
 
+int VideoStreamDataSize(void *pDecoder, int nStreamBufIndex) {
+    (void)nStreamBufIndex;
+    fake_decoder_t *d = (fake_decoder_t *)pDecoder;
+    if (!d) {
+        return 0;
+    }
+    return (int)(d->pending_count + d->delayed_count);
+}
+
+int ValidPictureNum(void *pDecoder, int nStreamIndex) {
+    (void)nStreamIndex;
+    fake_decoder_t *d = (fake_decoder_t *)pDecoder;
+    if (!d) {
+        return 0;
+    }
+    int count = 0;
+    for (size_t i = 0; i < FAKE_MAX_Q; i++) {
+        if (d->pic_ready[i]) {
+            count++;
+        }
+    }
+    return count;
+}
+
 void DestroyVideoDecoder(void *pDecoder) {
     fake_decoder_t *d = (fake_decoder_t *)pDecoder;
     if (!d) {
@@ -340,6 +402,8 @@ void DestroyVideoDecoder(void *pDecoder) {
     }
     for (size_t i = 0; i < FAKE_MAX_Q; i++) {
         free(d->pic_bufs[i]);
+        free(d->pic_u_bufs[i]);
+        free(d->pic_v_bufs[i]);
     }
     free(d);
 }
@@ -412,12 +476,26 @@ int VideoEncSetParameter(void *pEncoder, int indexType, void *paramData) {
     }
     switch (indexType) {
         case CEDAR_VENC_IDX_H264Param: {
+            if (((uintptr_t)paramData & 7u) != 0) {
+                return -10;
+            }
             const VencH264Param *p = (const VencH264Param *)paramData;
+            if (p->sQPRange.nMinqp > p->sQPRange.nQpInit ||
+                p->sQPRange.nQpInit > p->sQPRange.nMaxqp) {
+                return -11;
+            }
             e->gop = p->nMaxKeyInterval > 0 ? p->nMaxKeyInterval : 30;
             return 0;
         }
         case CEDAR_VENC_IDX_H265Param: {
+            if (((uintptr_t)paramData & 7u) != 0) {
+                return -10;
+            }
             const VencH265Param *p = (const VencH265Param *)paramData;
+            if (p->sQPRange.nMinqp > p->sQPRange.nQpInit ||
+                p->sQPRange.nQpInit > p->sQPRange.nMaxqp) {
+                return -11;
+            }
             e->gop = p->idr_period > 0 ? p->idr_period : 30;
             return 0;
         }
@@ -535,6 +613,23 @@ int VideoEncodeOneFrame(void *pEncoder) {
     uint32_t stride = e->base_cfg.nStride;
     const uint8_t *py = e->submitted.pAddrVirY;
     const uint8_t *pc = e->submitted.pAddrVirC;
+
+    /* Special failure sentinel to exercise input-pool cleanup on encode failure */
+    if (w >= 4u && py[0] == 'F' && py[1] == 'A' && py[2] == 'I' && py[3] == 'L') {
+        e->has_submitted = false;
+        return -5;
+    }
+
+    /* Verify chroma stride padding uses neutral 0x80 rather than 0x00 */
+    if (stride > w) {
+        uint8_t pad_byte = (e->base_cfg.eInputFormat == CEDAR_VENC_PIX_YUV420SP ||
+                            e->base_cfg.eInputFormat == CEDAR_VENC_PIX_YVU420SP)
+                               ? pc[w]
+                               : pc[w / 2u];
+        if (pad_byte != 0x80u) {
+            return -9;
+        }
+    }
 
     uint32_t sum_y = 0;
     for (uint32_t y = 0; y < h; y++) {
