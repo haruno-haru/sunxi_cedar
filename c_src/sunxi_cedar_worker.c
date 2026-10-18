@@ -204,6 +204,8 @@ typedef struct {
     uint8_t  wire_codec;
     uint8_t  wire_output_fmt;
     bool     deinterleave_nv12;
+    bool     has_pushed;
+    bool     flush_delimiter_sent;
 } decoder_slot_t;
 
 typedef struct {
@@ -1677,10 +1679,80 @@ static bool handle_dec_open(worker_state_t *st, uint32_t req_id,
     slot->wire_codec = wire_codec;
     slot->wire_output_fmt = wire_fmt;
     slot->deinterleave_nv12 = deinterleave;
+    slot->has_pushed = false;
+    slot->flush_delimiter_sent = false;
 
     bool ok = send_response_buf(st->out_fd, req_id, &resp);
     bb_free(&resp);
     return ok;
+}
+
+static bool submit_decoder_bytes(cedar_runtime_t *rt, void *handle,
+                                 const uint8_t *data, uint32_t data_len, int64_t pts,
+                                 int *out_rc, const char **out_err) {
+    char *buf = NULL;
+    char *ring_buf = NULL;
+    int buf_size = 0;
+    int ring_size = 0;
+
+    int rc = rt->RequestVideoStreamBuffer(
+        handle, (int)data_len, &buf, &buf_size, &ring_buf, &ring_size, 0);
+    if (rc != 0) {
+        *out_rc = rc;
+        *out_err = "RequestVideoStreamBuffer failed";
+        return false;
+    }
+
+    if (buf_size < 0 || ring_size < 0 ||
+        (uint64_t)buf_size + (uint64_t)ring_size < (uint64_t)data_len) {
+        *out_rc = 0;
+        *out_err = "Insufficient stream ring buffer space";
+        return false;
+    }
+
+    size_t first = data_len <= (uint32_t)buf_size ? (size_t)data_len : (size_t)buf_size;
+    if (first > 0) {
+        if (!buf) {
+            *out_rc = 0;
+            *out_err = "NULL stream buffer pointer";
+            return false;
+        }
+        memcpy(buf, data, first);
+    }
+    if (first < data_len) {
+        size_t second = (size_t)data_len - first;
+        if (!ring_buf) {
+            *out_rc = 0;
+            *out_err = "NULL ring wraparound buffer pointer";
+            return false;
+        }
+        memcpy(ring_buf, data + first, second);
+    }
+
+    VideoStreamDataInfo sdata;
+    memset(&sdata, 0, sizeof(sdata));
+    sdata.pData = (first > 0) ? buf : ring_buf;
+    if (!sdata.pData) {
+        *out_rc = 0;
+        *out_err = "NULL stream data pointer";
+        return false;
+    }
+    sdata.nLength = (int)data_len;
+    sdata.nPts = pts;
+    sdata.bIsFirstPart = 1;
+    sdata.bIsLastPart = 1;
+    sdata.nID = 0;
+    sdata.nStreamIndex = 0;
+    sdata.bValid = 1;
+
+    rc = rt->SubmitVideoStreamData(handle, &sdata, 0);
+    if (rc != 0) {
+        *out_rc = rc;
+        *out_err = "SubmitVideoStreamData failed";
+        return false;
+    }
+
+    return true;
 }
 
 static bool handle_dec_push(worker_state_t *st, uint32_t req_id,
@@ -1708,62 +1780,15 @@ static bool handle_dec_push(worker_state_t *st, uint32_t req_id,
     }
 
     const uint8_t *data = payload + 20;
-    char *buf = NULL;
-    char *ring_buf = NULL;
-    int buf_size = 0;
-    int ring_size = 0;
-
-    int rc = st->rt.RequestVideoStreamBuffer(
-        slot->handle, (int)data_len, &buf, &buf_size, &ring_buf, &ring_size, 0);
-    if (rc != 0) {
+    int rc = 0;
+    const char *err = NULL;
+    if (!submit_decoder_bytes(&st->rt, slot->handle, data, data_len, pts, &rc, &err)) {
         return send_error(st->out_fd, req_id, RES_ERR_DECODE_FAILED,
-                          STAGE_DECODER_PUSH, rc, "RequestVideoStreamBuffer failed");
+                          STAGE_DECODER_PUSH, rc, err);
     }
 
-    if (buf_size < 0 || ring_size < 0 ||
-        (uint64_t)buf_size + (uint64_t)ring_size < (uint64_t)data_len) {
-        return send_error(st->out_fd, req_id, RES_ERR_DECODE_FAILED,
-                          STAGE_DECODER_PUSH, 0, "Insufficient stream ring buffer space");
-    }
-
-    size_t first = data_len <= (uint32_t)buf_size ? (size_t)data_len : (size_t)buf_size;
-    if (first > 0) {
-        if (!buf) {
-            return send_error(st->out_fd, req_id, RES_ERR_DECODE_FAILED,
-                              STAGE_DECODER_PUSH, 0, "NULL stream buffer pointer");
-        }
-        memcpy(buf, data, first);
-    }
-    if (first < data_len) {
-        size_t second = (size_t)data_len - first;
-        if (!ring_buf) {
-            return send_error(st->out_fd, req_id, RES_ERR_DECODE_FAILED,
-                              STAGE_DECODER_PUSH, 0, "NULL ring wraparound buffer pointer");
-        }
-        memcpy(ring_buf, data + first, second);
-    }
-
-    VideoStreamDataInfo sdata;
-    memset(&sdata, 0, sizeof(sdata));
-    sdata.pData = (first > 0) ? buf : ring_buf;
-    if (!sdata.pData) {
-        return send_error(st->out_fd, req_id, RES_ERR_DECODE_FAILED,
-                          STAGE_DECODER_PUSH, 0, "NULL stream data pointer");
-    }
-    sdata.nLength = (int)data_len;
-    sdata.nPts = pts;
-    sdata.bIsFirstPart = 1;
-    sdata.bIsLastPart = 1;
-    sdata.nID = 0;
-    sdata.nStreamIndex = 0;
-    sdata.bValid = 1;
-
-    rc = st->rt.SubmitVideoStreamData(slot->handle, &sdata, 0);
-    if (rc != 0) {
-        return send_error(st->out_fd, req_id, RES_ERR_DECODE_FAILED,
-                          STAGE_DECODER_PUSH, rc, "SubmitVideoStreamData failed");
-    }
-
+    slot->has_pushed = true;
+    slot->flush_delimiter_sent = false;
     return run_decode_and_drain(st, req_id, slot, 0);
 }
 
@@ -1779,6 +1804,29 @@ static bool handle_dec_flush(worker_state_t *st, uint32_t req_id,
         return send_error(st->out_fd, req_id, RES_ERR_SLOT_NOT_FOUND,
                           STAGE_DECODER_DECODE, 0, "Decoder handle not found");
     }
+
+    /*
+     * Stream-mode CedarX Annex-B parsers (H.264/HEVC) hold the final VCL slice
+     * open until another start-code-prefixed delimiter NAL arrives. Submit a
+     * standard non-picture delimiter once on flush so undelimited streams
+     * output their final frame reliably.
+     */
+    if (slot->has_pushed && !slot->flush_delimiter_sent) {
+        static const uint8_t hevc_aud[] = {0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50};
+        static const uint8_t h264_eos[] = {0x00, 0x00, 0x00, 0x01, 0x0A};
+        int drc = 0;
+        const char *derr = NULL;
+
+        if (slot->wire_codec == WIRE_DEC_CODEC_HEVC) {
+            (void)submit_decoder_bytes(&st->rt, slot->handle, hevc_aud,
+                                       (uint32_t)sizeof(hevc_aud), -1, &drc, &derr);
+        } else if (slot->wire_codec == WIRE_DEC_CODEC_H264) {
+            (void)submit_decoder_bytes(&st->rt, slot->handle, h264_eos,
+                                       (uint32_t)sizeof(h264_eos), -1, &drc, &derr);
+        }
+        slot->flush_delimiter_sent = true;
+    }
+
     return run_decode_and_drain(st, req_id, slot, 1);
 }
 

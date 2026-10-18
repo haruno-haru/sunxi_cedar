@@ -176,6 +176,14 @@ int SubmitVideoStreamData(void *pDecoder, VideoStreamDataInfo *pDataInfo, int nS
     }
     d->ring_write_pos = (d->ring_write_pos + len) % FAKE_RING_SIZE;
 
+    /* Ignore standard non-picture flush delimiter NALs (H.264 EOS / HEVC AUD) */
+    static const uint8_t h264_eos[] = {0x00, 0x00, 0x00, 0x01, 0x0A};
+    static const uint8_t hevc_aud[] = {0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50};
+    if ((len == sizeof(h264_eos) && memcmp(tmp, h264_eos, sizeof(h264_eos)) == 0) ||
+        (len == sizeof(hevc_aud) && memcmp(tmp, hevc_aud, sizeof(hevc_aud)) == 0)) {
+        return 0;
+    }
+
     fake_dec_pkt_t pkt;
     memset(&pkt, 0, sizeof(pkt));
     pkt.pts = pDataInfo->nPts;
