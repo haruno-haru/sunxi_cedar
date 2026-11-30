@@ -70,7 +70,7 @@ defmodule SunxiCedar.MixProject do
 
   defp deps do
     [
-      {:elixir_make, "~> 0.9", runtime: false},
+      {:elixir_make, "~> 0.10", runtime: false},
       {:cc_precompiler, "~> 0.1", runtime: false},
       {:ex_doc, "~> 0.34", only: [:dev, :docs], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
